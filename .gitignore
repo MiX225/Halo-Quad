@@ -1,0 +1,13 @@
+# Not part of the mod: reverse-engineering workspace and build output
+/ghidra_proj/
+/out/
+/extract/
+/refs/
+/tools/
+/mod/build/
+__pycache__/
+*.log
+*.pdb
+*.lib
+*.exp
+*.obj

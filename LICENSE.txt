@@ -1,0 +1,12 @@
+HaloQuad - Copyright (c) 2026 MiX225. All rights reserved.
+
+This software is provided for personal, non-commercial use with a legally owned copy of
+Halo: The Master Chief Collection. No license is granted to copy, modify, redistribute or
+reuse the source code or the binaries for other purposes without the written permission of
+the copyright holder, except where such use is permitted by law.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND. In no event shall the
+author be liable for any claim, damages or other liability arising from its use.
+
+Halo: The Master Chief Collection is a trademark of Microsoft Corporation. This project is
+not affiliated with or endorsed by Microsoft, 343 Industries or Saber Interactive.
