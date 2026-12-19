@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased - experimental Halo 1 branch (h1-experimental)
+
+Not part of the Halo 2 beta: this branch is where Halo 1 support is being built. It is off by
+default, and the Halo 2 behaviour is that of v0.14 beta.
+
+- Build v0.14-h1.1: logging only. The option `h1_log=1` writes the state of Halo 1's co-op glue to
+  the log (role, session membership, player and user tables, record counters). Nothing in halo1.dll
+  is patched or hooked. The self-test compares the Halo 1 byte signatures with the game's
+  halo1.dll (fourth argument) and runs the reader on a made-up image of the engine's globals.
+
 ## v0.14 beta — 2026-12-19
 
 First public beta. Tested with three players through the whole Halo 2 campaign.

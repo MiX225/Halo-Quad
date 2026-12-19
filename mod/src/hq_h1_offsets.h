@@ -1,0 +1,88 @@
+// hq_h1_offsets.h - every place in halo1.dll (Halo: CE Anniversary in MCC 1.3528, build tag
+// 2025.08.16.178512.1) that the Halo 1 code of HaloQuad relies on: the data the log reads, the
+// byte signatures that identify the build, and later the hooks. All values are RVAs from the image
+// base 0x180000000. EXPERIMENTAL: this table exists on the h1-experimental branch only.
+//
+// How the stock online coop works (decoded 2026-12-20): the host builds one record per tick with
+// the actions of players 0 and 1 and sends it to the client as the engine event MSG_DET_INPUT;
+// the client answers with MSG_RAW_INPUT (its own action and the acknowledgements of the records).
+// The engine itself has room for four players: the simulation gets four action slots and a mask.
+#pragma once
+#include <stdint.h>
+
+// ---- data read by the log
+#define H1_PLAYER_COUNT    0x01B7B910   // u16: players the engine simulates (stock online coop: 2)
+#define H1_IS_CLIENT       0x01B7B4AC   // i32: -1 no coop session, 0 host, 1 client
+#define H1_NET_STATE       0x02E3B460   // i32: state of the glue (frame number; 0xC..0xF = markers)
+#define H1_SESSION         0x02E3B478   // -> engine session S (0 = none); S+0x30 = membership M
+#define H1_MCC_SESSION     0x02E3CE50   // -> +0x10 -> MCC's session: member array +0x120, count +0x128
+#define H1_REMOTE_PEER     0x01BE96FC   // i32: peer index of the other player
+#define H1_EV_RAW          0x01B7AA54   // i32: engine event index of MSG_RAW_INPUT
+#define H1_EV_DET          0x01B7AA68   // i32: ... of MSG_DET_INPUT
+#define H1_EV_SKINS        0x01B7AA6C   // i32: ... of MSG_SKINS_DATA
+#define H1_JOURNAL_MODE    0x01B7B630   // u8: 1 = the input journal is used (static in this build)
+#define H1_GLUE_OBJECT     0x02E3B990   // -> the glue's engine object; role bytes +0x30..+0x33
+#define H1_MCC_IFACE       0x02E3B9A0   // -> MCC's interface object (0 = not under MCC)
+#define H1_USER_GLOBALS    0x02EA2D90   // player -> user at +4+4p, user -> player at +0xB8+4u (-1 = none)
+#define H1_PLAYERS         0x01C40480   // player array object: count +0x20 (u16), index stride +0x22 (u16),
+                                        //   data offset +0x34 (i32); records of 0xC20 bytes from the data:
+                                        //   owner +0x1A, index +0x1B, skin +0xAE (0xF bytes)
+#define H1_PLAYER_SIZE     0xC20
+#define H1_INPUT_FLAGS     0x02B31C10   // byte +0 input on, +1 .., +2 shared block; user states at +4+4u
+#define H1_GAME_STATE      0x02B236E0   // i32
+#define H1_TICK_TIMES      0x02E9FD68   // -> +0xC tick counter
+#define H1_START_FLAG      0x02B2101B   // u8: the other player has started (host side)
+#define H1_RAW_STATE       0x01BA3A00   // 0x58 bytes: the latest RAW input; flags +0x38, +0x39; seq +0x60
+#define H1_IN_QUEUE_COUNT  0x01BA39E0   // i32: records ready for the simulation (client)
+#define H1_OUT_QUEUE_COUNT 0x01BA39F0   // i32: records without an acknowledgement (host)
+#define H1_DET_SEQ         0x01BA39F8   // i32: next record number (host) / records consumed (client)
+#define H1_DET_FRAME       0x01B7AA70   // i32: next frame number (host) / next expected record (client)
+#define H1_RAW_SEQ         0x02E3B474   // i32: next RAW input number (client)
+#define H1_STORE_COUNT     0x02B04E40   // i32: records received out of order (client)
+#define H1_BUFFERED        0x02E9FDE0   // i32: frames buffered (client; steers its tick rate)
+#define H1_SKINS_HAVE      0x01BE96F7   // u8: the other player's skins were received
+#define H1_SKINS_SEND      0x01BE96F8   // u8: own skins are to be sent
+#define H1_REC_COUNTER     0x02E3B480   // i32
+#define H1_SPLITSCREEN     0x02E3B821   // u8
+
+// membership M = S+0x30
+#define H1M_LOCAL          0x30         // i32: local machine
+#define H1M_HOST           0x34         // i32: host machine
+#define H1M_MACHINES       0x48         // -> machine records of 0x118 bytes: flags +0 (bit0 valid,
+                                        //    bit1 joined), peer index +8
+#define H1M_MACHINE_SIZE   0x118
+#define H1M_COUNT          0x50         // i32
+#define H1M_PEER_MACHINE   0x58         // i32[32]: machine index of a peer (-1 = none)
+#define H1M_JOINER         0x138        // i32: machine being joined (-1)
+#define H1MCC_MEMBER_COUNT 0x128       // i32: members of MCC's session (in the object at +0x10)
+
+// ---- code and data signatures: the first eight bytes at the address. Any mismatch means another
+// build: the Halo 1 code of the mod must then stay off. Code rows are the functions the N-player
+// glue will hook (names in braces = what they do in the stock game).
+struct H1Sig {
+    const char* what;
+    uint32_t rva;
+    uint8_t bytes[8];
+};
+static const H1Sig kH1Sigs[] = {
+    {"player count = 2",   0x067FD2, {0xb8, 0x02, 0x00, 0x00, 0x00, 0x88, 0x15, 0x44}},   // mov eax,2
+    {"is_client store",    0x067ECD, {0x44, 0x89, 0x3d, 0xd8, 0x35, 0xb1, 0x01, 0xc6}},
+    {"event dispatcher",   0x0554B0, {0x4c, 0x8b, 0xdc, 0x55, 0x48, 0x81, 0xec, 0xa0}},   // FUN_1800554b0
+    {"record build",       0x0571E0, {0x40, 0x53, 0x48, 0x81, 0xec, 0x90, 0x00, 0x00}},   // FUN_1800571e0
+    {"merge actions",      0x0AB1324, {0x48, 0x89, 0x5c, 0x24, 0x18, 0x55, 0x56, 0x57}},   // FUN_180ab1324
+    {"send wrapper",       0x0AB14E0, {0x40, 0x53, 0x48, 0x81, 0xec, 0x90, 0x00, 0x00}},   // FUN_180ab14e0
+    {"record encode",      0x057E00, {0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83}},   // FUN_180057e00
+    {"record decode",      0x057D50, {0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83}},   // FUN_180057d50
+    {"resender",           0x055F60, {0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55}},   // FUN_180055f60
+    {"raw input sender",   0x056420, {0x4c, 0x8b, 0xdc, 0x57, 0x48, 0x83, 0xec, 0x40}},   // FUN_180056420
+    {"coop tick",          0x056770, {0x48, 0x8b, 0xc4, 0x57, 0x41, 0x54, 0x41, 0x55}},   // FUN_180056770
+    {"host send",          0x0B7D510, {0x80, 0x3d, 0x19, 0xe1, 0xff, 0x00, 0x00, 0x74}},   // FUN_180b7d510
+    {"action encode",      0x054510, {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x7c}},   // FUN_180054510
+    {"engine event send",  0x01CFE60, {0x48, 0x8b, 0xc4, 0x55, 0x57, 0x41, 0x55, 0x41}},   // FUN_1801cfe60
+    {"payload pointer",    0x0577B0, {0x48, 0x8b, 0x02, 0xc3, 0xcc, 0xcc, 0xcc, 0xcc}},   // FUN_1800577b0
+    {"record factory",     0x1BA39B8, {0x00, 0xe9, 0x7e, 0x81, 0x01, 0x00, 0x00, 0x00}},   // -> vtable 0x1817EE900
+    {"event name RAW",     0x17EE718, {0x4d, 0x53, 0x47, 0x5f, 0x52, 0x41, 0x57, 0x5f}},   // "MSG_RAW_"
+    {"event name DET",     0x17EE728, {0x4d, 0x53, 0x47, 0x5f, 0x44, 0x45, 0x54, 0x5f}},   // "MSG_DET_"
+    {"journal mode = 1",   0x1B7B630, {0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00}},
+};
+#define H1_SIG_COUNT (sizeof(kH1Sigs) / sizeof(kH1Sigs[0]))

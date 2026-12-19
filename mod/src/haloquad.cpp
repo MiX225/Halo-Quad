@@ -36,6 +36,8 @@
 //   mcc_campaign_cap=1  MCC's shell (MCC-Win64-Shipping.exe) lets the Halo 2 campaign start with up
 //                       to 4 players; stock it allows 2, without asking careerdb.xml (three bytes)
 //   mcc_log=1           log the shell's message boxes and launch errors (two inline hooks)
+//   h1_log=0            EXPERIMENT (branch h1-experimental): the state of Halo 1's coop glue in the
+//                       log. Read-only: nothing in halo1.dll is patched or hooked yet (hq_h1.h)
 //
 // All offsets are for MCC build tag 2025.08.16.178512.1 (halo2.dll image base 0x180000000).
 // Every write is guarded by a check of the expected original bytes, so on another build the patch
@@ -51,6 +53,7 @@
 #include "hq_offsets.h"
 #include "hq_sync.h"
 #include "hq_vtlog.h"
+#include "hq_h1.h"
 
 extern "C" IMAGE_DOS_HEADER __ImageBase;   // linker-provided: this DLL
 
@@ -73,6 +76,7 @@ static int g_optMccCap = 1;        // MCC's shell lets the Halo 2 campaign start
 static int g_optMccLog = 1;        // log MCC's message boxes and launch errors
 static int g_optBigSync = 1;       // halo2: a synchronous message too big for one datagram goes in fragments, not lost
 static int g_optSyncBlocks = 1;    // halo2: players 3..4 and the events of a tick reach every guest (hq_sync.h)
+static int g_optH1Log = 0;         // halo1 (experimental): the state of the coop glue in the log, read-only
 
 static ULONGLONG NowMs() { return GetTickCount64() - g_t0; }
 
@@ -2376,6 +2380,9 @@ static void OnLoaded(Engine& e) {
     }
 }
 
+// halo1 (experimental): the glue is only read, from this thread; nothing is written or hooked
+static bool HqH1Read(const void* addr, void* out, size_t n) { return Rd(addr, out, n); }
+
 #pragma warning(push)
 #pragma warning(disable: 4702)   // the loop never ends
 static DWORD WINAPI Worker(void*) {
@@ -2395,6 +2402,9 @@ static DWORD WINAPI Worker(void*) {
             }
             if (e.loaded) {
                 Poll(e);
+                if (!e.patchH2 && g_optH1Log) {
+                    hq_h1::Dump(HqH1Read, Log, (uint64_t)e.base, NowMs());
+                }
                 if (e.patchH2) {
                     DumpH2Players(e);
                     DumpH2GamePlayers(e);
@@ -2443,6 +2453,7 @@ static void LoadOptions() {
     g_optSyncBlocks = GetPrivateProfileIntW(L"haloquad", L"h2_sync_blocks", 1, path) != 0;
     g_optMccCap = GetPrivateProfileIntW(L"haloquad", L"mcc_campaign_cap", 1, path) != 0;
     g_optMccLog = GetPrivateProfileIntW(L"haloquad", L"mcc_log", 1, path) != 0;
+    g_optH1Log = GetPrivateProfileIntW(L"haloquad", L"h1_log", 0, path) != 0;
 }
 
 // ------------------------------------------------------------------ WTSAPI32 proxy
@@ -2524,11 +2535,11 @@ static BOOL CALLBACK StartOnce(PINIT_ONCE, PVOID, PVOID*) {
     GetModuleFileNameW((HMODULE)&__ImageBase, self, MAX_PATH);
     g_mccBase = (const uint8_t*)GetModuleHandleW(L"MCC-Win64-Shipping.exe");
     g_mccEnd = g_mccBase ? g_mccBase + ImageSize(g_mccBase) : NULL;
-    Log("---- HaloQuad v0.14 start: %ws (h2_patch=%d poll_ms=%d h2_fake_players=%d h2_fake_mode=%d "
+    Log("---- HaloQuad v0.14-h1.1 start (experimental Halo 1 branch): %ws (h2_patch=%d poll_ms=%d h2_fake_players=%d h2_fake_mode=%d "
         "h2_fake_network=%d h2_quit_to_mcc=%d h2_netlog=%d h2_ifacelog=%d h2_one_link=%d h2_big_sync=%d "
-        "h2_sync_blocks=%d mcc_campaign_cap=%d mcc_log=%d)", self,
+        "h2_sync_blocks=%d mcc_campaign_cap=%d mcc_log=%d h1_log=%d)", self,
         g_optH2Patch, g_optPollMs, g_optFakePlayers, g_optFakeMode, g_optFakeNetwork, g_optQuitToMcc, g_optNetLog,
-        g_optIfaceLog, g_optOneLink, g_optBigSync, g_optSyncBlocks, g_optMccCap, g_optMccLog);
+        g_optIfaceLog, g_optOneLink, g_optBigSync, g_optSyncBlocks, g_optMccCap, g_optMccLog, g_optH1Log);
     if (g_mccBase) {
         Log("mcc loaded: base %p, size %#zx", g_mccBase, ImageSize(g_mccBase));
     } else {

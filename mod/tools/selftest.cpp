@@ -6,8 +6,9 @@
 // prologue of the packet receive wrapper.
 // With a second argument (the game's halo2.dll) it also compares every entry of the offset table
 // (src\hq_offsets.h: the hook signatures and the three byte patches) with that file; with a third
-// one (MCC-Win64-Shipping.exe) the shell's three campaign-cap bytes and two hook signatures.
-//   selftest.exe <path to WTSAPI32.dll> [path to halo2.dll [path to MCC-Win64-Shipping.exe]]
+// one (MCC-Win64-Shipping.exe) the shell's three campaign-cap bytes and two hook signatures; with
+// a fourth one (halo1.dll, experimental branch) the byte signatures of the Halo 1 table.
+//   selftest.exe <path to WTSAPI32.dll> [path to halo2.dll [path to MCC-Win64-Shipping.exe [path to halo1.dll]]]
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
 #include <stdint.h>
@@ -20,6 +21,8 @@
 #include "../src/hq_offsets.h"
 #include "../src/hq_sync.h"
 #include "../src/hq_vtlog.h"
+#include "../src/hq_h1_offsets.h"
+#include "../src/hq_h1.h"
 
 typedef BOOL(__stdcall* FnRegister)(HWND, DWORD);
 typedef BOOL(__stdcall* FnQueryToken)(ULONG, PHANDLE);
@@ -258,6 +261,177 @@ static int CheckMcc(const wchar_t* path) {
     printf("mcc table: %s (%d mismatches)\n", bad ? "WRONG BUILD OR TABLE" : "matches the file", bad);
     free(d);
     return bad ? 1 : 0;
+}
+
+// The Halo 1 table (experimental branch) against the real halo1.dll: the byte signatures of the
+// code and data the Halo 1 code relies on.
+static int CheckH1(const wchar_t* path) {
+    FILE* f = _wfopen(path, L"rb");
+    if (!f) {
+        printf("cannot open %ws (error %lu)\n", path, GetLastError());
+        return 1;
+    }
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t* d = (uint8_t*)malloc((size_t)size);
+    if (!d || fread(d, 1, (size_t)size, f) != (size_t)size) {
+        printf("cannot read %ws\n", path);
+        free(d);
+        return 1;
+    }
+    fclose(f);
+    const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)d;
+    if (size < (long)sizeof(IMAGE_DOS_HEADER) || dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 ||
+        dos->e_lfanew + (long)sizeof(IMAGE_NT_HEADERS) > size) {
+        printf("%ws is not a PE file\n", path);
+        free(d);
+        return 1;
+    }
+    const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(d + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+        nt->OptionalHeader.ImageBase != 0x180000000ull) {
+        printf("%ws is not the 64-bit engine with image base 180000000\n", path);
+        free(d);
+        return 1;
+    }
+    const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    int nsec = (int)nt->FileHeader.NumberOfSections;
+    auto at = [&](uint32_t rva, int len) -> const uint8_t* {
+        for (int i = 0; i < nsec; ++i) {
+            uint32_t va = sec[i].VirtualAddress;
+            uint32_t span = sec[i].Misc.VirtualSize > sec[i].SizeOfRawData ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData;
+            if (va <= rva && rva + (uint32_t)len <= va + span && rva - va < sec[i].SizeOfRawData) {
+                return d + sec[i].PointerToRawData + (rva - va);
+            }
+        }
+        return NULL;
+    };
+    printf("%ws: image base %llx, %d sections\n", path, (unsigned long long)nt->OptionalHeader.ImageBase, nsec);
+    int bad = 0;
+    for (size_t i = 0; i < H1_SIG_COUNT; ++i) {
+        const H1Sig& s = kH1Sigs[i];
+        const uint8_t* have = at(s.rva, 8);
+        bool ok = have && memcmp(have, s.bytes, 8) == 0;
+        printf("%-4s %-22s rva %08x\n", ok ? "ok" : "BAD", s.what, s.rva);
+        bad += !ok;
+    }
+    printf("halo1 table: %s (%d mismatches)\n", bad ? "WRONG BUILD OR TABLE" : "matches the file", bad);
+    free(d);
+    return bad ? 1 : 0;
+}
+
+// The Halo 1 reader on a made-up image of the engine's globals (a host with one client), laid out
+// the way the decompiled code reads it: the log must show exactly what was put in.
+static const uint8_t* g_h1Img;
+static uint64_t g_h1ImgSize;
+static bool H1TestRead(const void* addr, void* out, size_t n) {
+    uint64_t a = (uint64_t)(uintptr_t)addr;
+    if (a < (uint64_t)(uintptr_t)g_h1Img || a + n > (uint64_t)(uintptr_t)g_h1Img + g_h1ImgSize) return false;
+    memcpy(out, addr, n);
+    return true;
+}
+
+static int TestH1() {
+    const uint64_t kSize = 0x2F00000;
+    g_h1ImgSize = kSize;
+    uint8_t* img = (uint8_t*)calloc(1, (size_t)kSize);
+    g_h1Img = img;
+    if (!img) {
+        printf("halo1 self-test: no memory\n");
+        return 1;
+    }
+    int fails = 0;
+    auto check = [&](bool ok, const char* what) {
+        printf("%-4s halo1 %s\n", ok ? "ok" : "BAD", what);
+        fails += !ok;
+    };
+    const uint64_t base = (uint64_t)(uintptr_t)img;
+    auto w8 = [&](uint32_t off, uint8_t v) { img[off] = v; };
+    auto w16 = [&](uint32_t off, uint16_t v) { memcpy(img + off, &v, 2); };
+    auto w32 = [&](uint32_t off, int32_t v) { memcpy(img + off, &v, 4); };
+    auto w64 = [&](uint32_t off, uint64_t v) { memcpy(img + off, &v, 8); };
+    // membership at session+0x30: local machine 0 = host = peer 0, machine 1 = peer 1 (the client)
+    const uint32_t session = 0x100000, machines = 0x101000, mcc = 0x102000, mccObj = 0x102100, glue = 0x103000;
+    w64(H1_SESSION, base + session);
+    w32(session + 0x30 + H1M_LOCAL, 0);
+    w32(session + 0x30 + H1M_HOST, 0);
+    w64(session + 0x30 + H1M_MACHINES, base + machines);
+    w32(session + 0x30 + H1M_COUNT, 2);
+    w32(session + 0x30 + H1M_PEER_MACHINE, 0);
+    w32(session + 0x30 + H1M_PEER_MACHINE + 4, 1);
+    w8(machines, 3);
+    w32(machines + 8, 0);
+    w8(machines + H1M_MACHINE_SIZE, 3);
+    w32(machines + H1M_MACHINE_SIZE + 8, 1);
+    w64(H1_MCC_SESSION, base + mcc);
+    w64(mcc + 0x10, base + mccObj);
+    w32(mccObj + H1MCC_MEMBER_COUNT, 2);
+    w16(H1_PLAYER_COUNT, 2);
+    w32(H1_IS_CLIENT, 0);
+    // unused entries hold -1 in the engine (nothing assigned); the test image starts zeroed
+    for (int i = 0; i < 8; ++i) w32(session + 0x30 + H1M_PEER_MACHINE + 4 * i, -1);
+    for (int i = 0; i < 4; ++i) {
+        w32(H1_USER_GLOBALS + 4 + 4 * i, -1);
+        w32(H1_USER_GLOBALS + 0xB8 + 4 * i, -1);
+    }
+    w32(session + 0x30 + H1M_PEER_MACHINE, 0);
+    w32(session + 0x30 + H1M_PEER_MACHINE + 4, 1);
+    w32(H1_USER_GLOBALS + 4, 0);        // player 0 is user 0
+    w32(H1_USER_GLOBALS + 0xB8, 0);     // user 0 is player 0
+    w16(H1_PLAYERS + 0x20, 2);          // two player records, index stride 2, data at +0x40
+    w16(H1_PLAYERS + 0x22, 2);
+    w32(H1_PLAYERS + 0x34, 0x40);
+    img[H1_PLAYERS + 0x40 + 0x1A] = 1;
+    img[H1_PLAYERS + 0x40 + 0x1B] = 0;
+    img[H1_PLAYERS + 0x40 + H1_PLAYER_SIZE + 0x1A] = 2;
+    img[H1_PLAYERS + 0x40 + H1_PLAYER_SIZE + 0x1B] = 1;
+    w64(H1_GLUE_OBJECT, base + glue);
+    img[glue + 0x32] = 1;               // the glue object says "host"
+    w32(H1_DET_SEQ, 700);
+    w32(H1_DET_FRAME, 701);
+    w32(H1_OUT_QUEUE_COUNT, 4);
+    w32(H1_EV_DET, 5);
+
+    hq_h1::State s;
+    check(hq_h1::Read(H1TestRead, base, s) && s.ok, "globals are read");
+    check(s.playerCount == 2 && s.isClient == 0, "player count 2, host");
+    check(s.localMachine == 0 && s.hostMachine == 0 && s.machineCount == 2, "membership: local 0, host 0, 2 machines");
+    check(s.peerMachine[0] == 0 && s.peerMachine[1] == 1 && s.peerMachine[2] == -1, "peer -> machine table");
+    check(s.machineFlags[1] == 3 && s.machinePeer[1] == 1 && s.machineFlags[0] == 3, "machine records: flags and peer");
+    check(s.mccMembers == 2, "MCC session members");
+    check(s.playerUser[0] == 0 && s.playerUser[1] == -1 && s.userPlayer[0] == 0 && s.userPlayer[1] == -1,
+          "player <-> user table");
+    check(s.players == 2 && s.owner[0] == 1 && s.index[0] == 0 && s.owner[1] == 2 && s.index[1] == 1,
+          "player records: owner and index");
+    check(s.glueRole == 0x00010000u, "glue object role bytes");
+    check(s.detSeq == 700 && s.detFrame == 701 && s.outQueue == 4 && s.evDet == 5, "counters");
+    char line[512];
+    hq_h1::FormatLine(s, line, sizeof(line));
+    printf("  %s\n", line);
+    check(strstr(line, "role host") && strstr(line, "players 2") && strstr(line, "det seq 700 frame 701"),
+          "log line");
+    uint64_t layout = hq_h1::Layout(s);
+    w32(session + 0x30 + H1M_COUNT, 3);
+    hq_h1::State s2;
+    hq_h1::Read(H1TestRead, base, s2);
+    check(s2.machineCount == 3 && hq_h1::Layout(s2) != layout, "a third machine changes the layout signature");
+    w32(session + 0x30 + H1M_COUNT, 2);
+    w32(H1_DET_SEQ, 701);
+    hq_h1::State s3;
+    hq_h1::Read(H1TestRead, base, s3);
+    check(s3.detSeq == 701 && hq_h1::Layout(s3) == layout, "a counter change keeps the layout signature");
+    w64(H1_SESSION, 0);
+    hq_h1::State s4;
+    hq_h1::Read(H1TestRead, base, s4);
+    check(s4.ok && s4.session == 0 && s4.machineCount == -1 && s4.localMachine == -1 && s4.peerMachine[1] == -1,
+          "without a session the membership stays unknown");
+    hq_h1::State s5;
+    check(!hq_h1::Read(H1TestRead, 0, s5), "no module base: nothing is read");
+    free(img);
+    g_h1Img = NULL;
+    printf("halo1 self-test: %s (%d failed)\n", fails ? "FAILED" : "passed", fails);
+    return fails;
 }
 
 static void TestLog(const char* fmt, ...) {
@@ -843,14 +1017,16 @@ static int TestSync() {
 int wmain(int argc, wchar_t** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);             // what printed before a crash must be visible
     if (argc < 2) {
-        fwprintf(stderr, L"usage: selftest.exe <path to WTSAPI32.dll> [path to halo2.dll [path to MCC-Win64-Shipping.exe]]\n");
+        fwprintf(stderr, L"usage: selftest.exe <path to WTSAPI32.dll> [path to halo2.dll [path to MCC-Win64-Shipping.exe [path to halo1.dll]]]\n");
         return 2;
     }
     int hookFails = TestHooks();
     hookFails += TestVtLog();
     hookFails += TestSync();
+    hookFails += TestH1();
     if (argc > 2) hookFails += CheckOffsets(argv[2]);
     if (argc > 3) hookFails += CheckMcc(argv[3]);
+    if (argc > 4) hookFails += CheckH1(argv[4]);
 
     HMODULE mod = LoadLibraryW(argv[1]);
     if (!mod) {
