@@ -37,10 +37,8 @@ player on the board.
 ## v0.8 – v0.10 — 2026-12-11 … 2026-12-13 (not published)
 
 First online tests with two machines: a clean two-player session works, including Save & Quit.
-Local test mode with extra idle players on one machine (`h2_fake_players`), the offset table with
-a self-test against the real game files, and the engine ↔ MCC interface log.
+The offset table with a self-test against the real game files.
 
 ## v0.1 – v0.7 — 2026-12-11 (not published)
 
-The proxy DLL, the two engine patches, the log, and the local four-player mode on one machine
-(with the Save & Quit fix `h2_quit_to_mcc`).
+The proxy DLL, the two engine patches, the log, and the Save & Quit fix `h2_quit_to_mcc`.

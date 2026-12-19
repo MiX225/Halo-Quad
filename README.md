@@ -72,21 +72,12 @@ Difficulty, skulls and the rest are set by the host as in ordinary co-op.
 
 ```ini
 [haloquad]
-h2_patch=1            ; 1 = lift the player limit in the Halo 2 engine, 0 = log only
-poll_ms=1             ; log period, milliseconds
 h2_quit_to_mcc=-1     ; Save & Quit returns to MCC: -1 = automatic, 0 = never, 1 = always
-h2_netlog=1           ; network log (needed to look into problems)
-h2_ifacelog=1         ; log of the calls between the engine and MCC's shell
-h2_one_link=0         ; old experiment, leave at 0
-h2_big_sync=1         ; fallback route for oversized messages (not used in practice)
 h2_sync_blocks=1      ; carry the state of players 3-4 to every guest; 0 = off
                       ; (a third player cannot start the game with 0)
 mcc_campaign_cap=1    ; MCC's shell lets a Halo 2 campaign start with four players, 0 = off
 mcc_log=1             ; log the shell's message boxes and launch errors
 ```
-
-`haloquad-bolvanchik.ini` is only for the "host + guest + idle dummy player" test and is not needed
-for normal play.
 
 ## How it works
 
