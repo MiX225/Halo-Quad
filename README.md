@@ -51,12 +51,16 @@ not know; please attach the log to an issue.
 
 ## Play
 
-The host opens a Halo 2 campaign lobby, invites up to three friends and starts the mission. On the
+Every player need to download "Halo 2 3/4 Player Co-Op Fixes" mod from Steam Workshop and Halo's 2 MP component. 
+Mod link is:
+https://steamcommunity.com/sharedfiles/filedetails/?id=3730810482
+
+The host opens a Halo 2 custom campaign lobby, invites up to three friends and starts the mission. On the
 guests' screens a waiting message can stay for a few seconds after loading; it closes by itself.
 Difficulty, skulls and the rest are set by the host as in ordinary co-op.
 
 ## Known issues
-
+- **Armory** The modded Armory is crashing lobby, so it is reccomended to sart the game from Cairo Station. This was tested in 2-player vanilla engine too.
 - **End of the game.** After the final cutscenes the lobby is disbanded with a "connection
   interrupted" message. The campaign is over at that point, so nothing is lost; form the lobby
   again to keep playing.
