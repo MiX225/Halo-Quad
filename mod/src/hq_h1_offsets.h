@@ -13,18 +13,23 @@
 // ---- data read by the log
 #define H1_PLAYER_COUNT    0x01B7B910   // u16: players the engine simulates (stock online coop: 2)
 #define H1_IS_CLIENT       0x01B7B4AC   // i32: -1 no coop session, 0 host, 1 client
-#define H1_NET_STATE       0x02E3B460   // i32: state of the glue (frame number; 0xC..0xF = markers)
-#define H1_SESSION         0x02E3B478   // -> engine session S (0 = none); S+0x30 = membership M
-#define H1_MCC_SESSION     0x02E3CE50   // -> +0x10 -> MCC's session: member array +0x120, count +0x128
-#define H1_REMOTE_PEER     0x01BE96FC   // i32: peer index of the other player
+#define H1_NET_STATE       0x02E3B460   // i32: state of the glue (0xC..0xF = markers pushed as control records)
+#define H1_SESSION         0x02E3B478   // -> engine session S (0 = none); S+0x30 = POINTER to the membership M
+#define H1_MCC_SESSION     0x02E3CE50   // -> +0x10 -> pointer to the same S (checked 2026-12-20 in FUN_180067ab0)
+#define H1_REMOTE_PEER     0x01BE96FC   // i32: the one peer the glue talks to: host = "clientID" of the last MCC
+                                        //   member (1 with two players); client = 0 (the host)
+#define H1S_MEMBERS        0x120        // in S: -> array of 0x10-byte entries {+0 ?, +8 member object}
+#define H1S_MEMBER_SIZE    0x10
 #define H1_EV_RAW          0x01B7AA54   // i32: engine event index of MSG_RAW_INPUT
 #define H1_EV_DET          0x01B7AA68   // i32: ... of MSG_DET_INPUT
 #define H1_EV_SKINS        0x01B7AA6C   // i32: ... of MSG_SKINS_DATA
 #define H1_JOURNAL_MODE    0x01B7B630   // u8: 1 = the input journal is used (static in this build)
-#define H1_GLUE_OBJECT     0x02E3B990   // -> the glue's engine object; role bytes +0x30..+0x33
+#define H1_GLUE_OBJECT     0x02E3B990   // -> an object of the glue (byte +0x20 cleared when the session starts)
 #define H1_MCC_IFACE       0x02E3B9A0   // -> MCC's interface object (0 = not under MCC)
-#define H1_USER_GLOBALS    0x02EA2D90   // player -> user at +4+4p, user -> player at +0xB8+4u (-1 = none)
-#define H1_PLAYERS         0x01C40480   // player array object: count +0x20 (u16), index stride +0x22 (u16),
+#define H1_USER_GLOBALS    0x02EA2D90   // UNVERIFIED layout (the log read garbage here on 2026-12-20): player -> user
+                                        //   at +4+4p, user -> player at +0xB8+4u (-1 = none)
+#define H1_PLAYERS         0x01C40480   // UNVERIFIED (AlphaRing OFFSET_HALO1_PV_PLAYERS): array object: count +0x20
+                                        //   (u16), index stride +0x22 (u16),
                                         //   data offset +0x34 (i32); records of 0xC20 bytes from the data:
                                         //   owner +0x1A, index +0x1B, skin +0xAE (0xF bytes)
 #define H1_PLAYER_SIZE     0xC20
@@ -35,9 +40,11 @@
 #define H1_RAW_STATE       0x01BA3A00   // 0x58 bytes: the latest RAW input; flags +0x38, +0x39; seq +0x60
 #define H1_IN_QUEUE_COUNT  0x01BA39E0   // i32: records ready for the simulation (client)
 #define H1_OUT_QUEUE_COUNT 0x01BA39F0   // i32: records without an acknowledgement (host)
-#define H1_DET_SEQ         0x01BA39F8   // i32: next record number (host) / records consumed (client)
-#define H1_DET_FRAME       0x01B7AA70   // i32: next frame number (host) / next expected record (client)
-#define H1_RAW_SEQ         0x02E3B474   // i32: next RAW input number (client)
+#define H1_DET_SEQ         0x01BA39F8   // i32: records built (host) / records consumed = its acknowledgement (client)
+#define H1_DET_FRAME       0x01B7AA70   // i32: next record NUMBER (host) / next expected record number (client);
+                                        //   a record is 0x6C bytes: two actions, +0x60 marker (0 = data, 0xC..0xF
+                                        //   = control), +0x64 number, +0x68 send time (not sent)
+#define H1_RAW_SEQ         0x02E3B474   // i32: RAW inputs sent (client; about 60 per second, stays 0 on the host)
 #define H1_STORE_COUNT     0x02B04E40   // i32: records received out of order (client)
 #define H1_BUFFERED        0x02E9FDE0   // i32: frames buffered (client; steers its tick rate)
 #define H1_SKINS_HAVE      0x01BE96F7   // u8: the other player's skins were received
@@ -45,7 +52,7 @@
 #define H1_REC_COUNTER     0x02E3B480   // i32
 #define H1_SPLITSCREEN     0x02E3B821   // u8
 
-// membership M = S+0x30
+// membership M = *(S+0x30), a pointer
 #define H1M_LOCAL          0x30         // i32: local machine
 #define H1M_HOST           0x34         // i32: host machine
 #define H1M_MACHINES       0x48         // -> machine records of 0x118 bytes: flags +0 (bit0 valid,
@@ -54,7 +61,18 @@
 #define H1M_COUNT          0x50         // i32
 #define H1M_PEER_MACHINE   0x58         // i32[32]: machine index of a peer (-1 = none)
 #define H1M_JOINER         0x138        // i32: machine being joined (-1)
-#define H1MCC_MEMBER_COUNT 0x128       // i32: members of MCC's session (in the object at +0x10)
+#define H1MCC_MEMBER_COUNT 0x128       // in S: i32 count of the member array at S+0x120
+
+// ---- graphics (decoded 2026-12-20 from the per-frame function around halo1+0x8A461..0x8AC41):
+// every frame the engine asks the script function CONFIG.LegacyMode for the target mode, then forces
+// classic when ANY of gfxObject != 0, gfxForceByte != 0, gfxMapValue == 0x261 or bit 2 of gfxMapFlags;
+// when the target differs from gfxShown it stores the new mode in gfxWanted and halo1+0x87160 applies it.
+#define H1_GFX_SHOWN       0x01B7AA84   // i32: Anniversary graphics are on screen (0 = classic)
+#define H1_GFX_WANTED      0x01B7AAB4   // i32: mode to switch to (1 = Anniversary)
+#define H1_GFX_OBJECT      0x02E9F820   // pointer: non-zero forces classic
+#define H1_GFX_FORCE_BYTE  0x02B22732   // u8: non-zero forces classic
+#define H1_GFX_MAP_VALUE   0x02B22748   // i32: 0x261 forces classic
+#define H1_GFX_MAP_FLAGS   0x02B227AC   // i32: bit 2 forces classic
 
 // ---- code and data signatures: the first eight bytes at the address. Any mismatch means another
 // build: the Halo 1 code of the mod must then stay off. Code rows are the functions the N-player

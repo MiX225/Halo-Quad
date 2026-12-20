@@ -351,83 +351,92 @@ static int TestH1() {
     auto w16 = [&](uint32_t off, uint16_t v) { memcpy(img + off, &v, 2); };
     auto w32 = [&](uint32_t off, int32_t v) { memcpy(img + off, &v, 4); };
     auto w64 = [&](uint32_t off, uint64_t v) { memcpy(img + off, &v, 8); };
-    // membership at session+0x30: local machine 0 = host = peer 0, machine 1 = peer 1 (the client)
-    const uint32_t session = 0x100000, machines = 0x101000, mcc = 0x102000, mccObj = 0x102100, glue = 0x103000;
+    // S is reached through H1_SESSION; S+0x30 POINTS at the membership; S+0x120 points at the
+    // members. Membership: local machine 0 = host = peer 0, machine 1 = peer 1 (the client).
+    const uint32_t session = 0x100000, machines = 0x101000, members = 0x102000, member0 = 0x102100,
+                   member1 = 0x102200, glue = 0x103000, member = 0x104000;
     w64(H1_SESSION, base + session);
-    w32(session + 0x30 + H1M_LOCAL, 0);
-    w32(session + 0x30 + H1M_HOST, 0);
-    w64(session + 0x30 + H1M_MACHINES, base + machines);
-    w32(session + 0x30 + H1M_COUNT, 2);
-    w32(session + 0x30 + H1M_PEER_MACHINE, 0);
-    w32(session + 0x30 + H1M_PEER_MACHINE + 4, 1);
+    w64(session + 0x30, base + member);              // a pointer: reading it inline gives garbage
+    w64(session + H1S_MEMBERS, base + members);
+    w32(session + H1MCC_MEMBER_COUNT, 2);
+    w64(members + 8, base + member0);
+    w64(members + H1S_MEMBER_SIZE + 8, base + member1);
+    img[member0 + 0x18] = 0x5a;
+    img[member1 + 0x18] = 0xa5;
+    w32(member + H1M_LOCAL, 0);
+    w32(member + H1M_HOST, 0);
+    w64(member + H1M_MACHINES, base + machines);
+    w32(member + H1M_COUNT, 2);
     w8(machines, 3);
     w32(machines + 8, 0);
     w8(machines + H1M_MACHINE_SIZE, 3);
     w32(machines + H1M_MACHINE_SIZE + 8, 1);
-    w64(H1_MCC_SESSION, base + mcc);
-    w64(mcc + 0x10, base + mccObj);
-    w32(mccObj + H1MCC_MEMBER_COUNT, 2);
     w16(H1_PLAYER_COUNT, 2);
     w32(H1_IS_CLIENT, 0);
+    w32(H1_REMOTE_PEER, 1);
     // unused entries hold -1 in the engine (nothing assigned); the test image starts zeroed
-    for (int i = 0; i < 8; ++i) w32(session + 0x30 + H1M_PEER_MACHINE + 4 * i, -1);
-    for (int i = 0; i < 4; ++i) {
-        w32(H1_USER_GLOBALS + 4 + 4 * i, -1);
-        w32(H1_USER_GLOBALS + 0xB8 + 4 * i, -1);
-    }
-    w32(session + 0x30 + H1M_PEER_MACHINE, 0);
-    w32(session + 0x30 + H1M_PEER_MACHINE + 4, 1);
-    w32(H1_USER_GLOBALS + 4, 0);        // player 0 is user 0
-    w32(H1_USER_GLOBALS + 0xB8, 0);     // user 0 is player 0
-    w16(H1_PLAYERS + 0x20, 2);          // two player records, index stride 2, data at +0x40
-    w16(H1_PLAYERS + 0x22, 2);
-    w32(H1_PLAYERS + 0x34, 0x40);
-    img[H1_PLAYERS + 0x40 + 0x1A] = 1;
-    img[H1_PLAYERS + 0x40 + 0x1B] = 0;
-    img[H1_PLAYERS + 0x40 + H1_PLAYER_SIZE + 0x1A] = 2;
-    img[H1_PLAYERS + 0x40 + H1_PLAYER_SIZE + 0x1B] = 1;
+    for (int i = 0; i < 8; ++i) w32(member + H1M_PEER_MACHINE + 4 * i, -1);
+    w32(member + H1M_PEER_MACHINE, 0);
+    w32(member + H1M_PEER_MACHINE + 4, 1);
     w64(H1_GLUE_OBJECT, base + glue);
-    img[glue + 0x32] = 1;               // the glue object says "host"
     w32(H1_DET_SEQ, 700);
     w32(H1_DET_FRAME, 701);
     w32(H1_OUT_QUEUE_COUNT, 4);
     w32(H1_EV_DET, 5);
+    w32(H1_GFX_SHOWN, 1);
+    w32(H1_GFX_WANTED, 1);
+    w32(H1_GFX_MAP_FLAGS, 0x11);   // bits 0 and 4: neither takes part in the classic decision
 
     hq_h1::State s;
     check(hq_h1::Read(H1TestRead, base, s) && s.ok, "globals are read");
-    check(s.playerCount == 2 && s.isClient == 0, "player count 2, host");
+    check(s.playerCount == 2 && s.isClient == 0 && s.remotePeer == 1, "player count 2, host, remote peer 1");
     check(s.localMachine == 0 && s.hostMachine == 0 && s.machineCount == 2, "membership: local 0, host 0, 2 machines");
     check(s.peerMachine[0] == 0 && s.peerMachine[1] == 1 && s.peerMachine[2] == -1, "peer -> machine table");
     check(s.machineFlags[1] == 3 && s.machinePeer[1] == 1 && s.machineFlags[0] == 3, "machine records: flags and peer");
-    check(s.mccMembers == 2, "MCC session members");
-    check(s.playerUser[0] == 0 && s.playerUser[1] == -1 && s.userPlayer[0] == 0 && s.userPlayer[1] == -1,
-          "player <-> user table");
-    check(s.players == 2 && s.owner[0] == 1 && s.index[0] == 0 && s.owner[1] == 2 && s.index[1] == 1,
-          "player records: owner and index");
-    check(s.glueRole == 0x00010000u, "glue object role bytes");
+    check(s.mccMembers == 2 && s.memberObject[0] == base + member0 && s.memberObject[1] == base + member1,
+          "MCC session members");
+    check(s.memberBytes[0][0x18] == 0x5a && s.memberBytes[1][0x18] == 0xa5, "member objects are dumped");
+    check(s.gfxShown == 1 && s.gfxWanted == 1 && !hq_h1::ClassicForced(s), "graphics: Anniversary on screen, not forced");
     check(s.detSeq == 700 && s.detFrame == 701 && s.outQueue == 4 && s.evDet == 5, "counters");
-    char line[512];
+    char line[640];
     hq_h1::FormatLine(s, line, sizeof(line));
     printf("  %s\n", line);
-    check(strstr(line, "role host") && strstr(line, "players 2") && strstr(line, "det seq 700 frame 701"),
+    check(strstr(line, "role host") && strstr(line, "players 2") && strstr(line, "det seq 700 frame 701") &&
+              strstr(line, "gfx shown 1 want 1 classic forced 0"),
           "log line");
     uint64_t layout = hq_h1::Layout(s);
-    w32(session + 0x30 + H1M_COUNT, 3);
+    w32(member + H1M_COUNT, 3);
     hq_h1::State s2;
     hq_h1::Read(H1TestRead, base, s2);
     check(s2.machineCount == 3 && hq_h1::Layout(s2) != layout, "a third machine changes the layout signature");
-    w32(session + 0x30 + H1M_COUNT, 2);
+    w32(member + H1M_COUNT, 2);
     w32(H1_DET_SEQ, 701);
     hq_h1::State s3;
     hq_h1::Read(H1TestRead, base, s3);
     check(s3.detSeq == 701 && hq_h1::Layout(s3) == layout, "a counter change keeps the layout signature");
-    w64(H1_SESSION, 0);
+    w32(H1_GFX_MAP_VALUE, 0x261);
     hq_h1::State s4;
     hq_h1::Read(H1TestRead, base, s4);
-    check(s4.ok && s4.session == 0 && s4.machineCount == -1 && s4.localMachine == -1 && s4.peerMachine[1] == -1,
-          "without a session the membership stays unknown");
+    check(hq_h1::ClassicForced(s4) && hq_h1::Layout(s4) != layout, "map value 0x261 forces classic and changes the layout");
+    w32(H1_GFX_MAP_VALUE, 0);
+    w32(H1_GFX_MAP_FLAGS, 0x04);
     hq_h1::State s5;
-    check(!hq_h1::Read(H1TestRead, 0, s5), "no module base: nothing is read");
+    hq_h1::Read(H1TestRead, base, s5);
+    check(hq_h1::ClassicForced(s5), "map flags bit 2 forces classic");
+    w32(H1_GFX_MAP_FLAGS, 0);
+    w64(H1_GFX_OBJECT, 0x1234);
+    hq_h1::State s6;
+    hq_h1::Read(H1TestRead, base, s6);
+    check(hq_h1::ClassicForced(s6), "a non-zero graphics object forces classic");
+    w64(H1_GFX_OBJECT, 0);
+    w64(H1_SESSION, 0);
+    hq_h1::State s7;
+    hq_h1::Read(H1TestRead, base, s7);
+    check(s7.ok && s7.session == 0 && s7.machineCount == -1 && s7.localMachine == -1 && s7.peerMachine[1] == -1 &&
+              s7.mccMembers == -1,
+          "without a session the membership stays unknown");
+    hq_h1::State s8;
+    check(!hq_h1::Read(H1TestRead, 0, s8), "no module base: nothing is read");
     free(img);
     g_h1Img = NULL;
     printf("halo1 self-test: %s (%d failed)\n", fails ? "FAILED" : "passed", fails);

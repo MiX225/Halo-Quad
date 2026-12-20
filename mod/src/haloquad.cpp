@@ -294,7 +294,9 @@ static Watch g_h2Watches[] = {
 // halo1.dll globals
 static Watch g_h1Watches[] = {
     {"player_count",     0x01B7B910, 2, MOD, 0, 0, 0, 0},
-    {"remote_idx",       0x01B7B4AC, 2, MOD, 0, 0, 0, 0},
+    {"role",             0x01B7B4AC, 4, MOD, 0, 0, 0, 0},
+    {"remote_idx",       0x01BE96FC, 4, MOD, 0, 0, 0, 0},
+    {"det_seq_next",     0x01B7AA70, 4, MOD, 0, 0, 0, 0},
     {"journal_mode",     0x01B7B630, 1, MOD, 0, 0, 0, 0},
     {"net_state",        0x02E3B460, 4, MOD, 0, 0, 0, 0},
     {"session",          0x02E3B478, 8, MOD, 0, 1, 0, 0},
@@ -302,7 +304,7 @@ static Watch g_h1Watches[] = {
     {"journal_enable",   0x02B776F0, 4, MOD, 0, 0, 0, 0},
     {"flag_2DA08E3",     0x02DA08E3, 1, MOD, 0, 0, 0, 0},
     {"det_q_count",      0x01BA39E0, 4, MOD, 1, 0, 0, 0},
-    {"det_expected",     0x01BA39F8, 4, MOD, 1, 0, 0, 0},
+    {"det_consumed",     0x01BA39F8, 4, MOD, 1, 0, 0, 0},
     {"journal_next",     0x02B776F4, 4, MOD, 1, 0, 0, 0},
     {"journal_last",     0x02B776F8, 4, MOD, 1, 0, 0, 0},
     {"journal_frame",    0x02B777BC, 4, MOD, 1, 0, 0, 0},
@@ -2535,7 +2537,7 @@ static BOOL CALLBACK StartOnce(PINIT_ONCE, PVOID, PVOID*) {
     GetModuleFileNameW((HMODULE)&__ImageBase, self, MAX_PATH);
     g_mccBase = (const uint8_t*)GetModuleHandleW(L"MCC-Win64-Shipping.exe");
     g_mccEnd = g_mccBase ? g_mccBase + ImageSize(g_mccBase) : NULL;
-    Log("---- HaloQuad v0.14-h1.1 start (experimental Halo 1 branch): %ws (h2_patch=%d poll_ms=%d h2_fake_players=%d h2_fake_mode=%d "
+    Log("---- HaloQuad v0.14-h1.2 start (experimental Halo 1 branch): %ws (h2_patch=%d poll_ms=%d h2_fake_players=%d h2_fake_mode=%d "
         "h2_fake_network=%d h2_quit_to_mcc=%d h2_netlog=%d h2_ifacelog=%d h2_one_link=%d h2_big_sync=%d "
         "h2_sync_blocks=%d mcc_campaign_cap=%d mcc_log=%d h1_log=%d)", self,
         g_optH2Patch, g_optPollMs, g_optFakePlayers, g_optFakeMode, g_optFakeNetwork, g_optQuitToMcc, g_optNetLog,

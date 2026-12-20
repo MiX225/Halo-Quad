@@ -5,6 +5,14 @@
 Not part of the Halo 2 beta: this branch is where Halo 1 support is being built. It is off by
 default, and the Halo 2 behaviour is that of v0.14 beta.
 
+- Build v0.14-h1.2: logging only, after the first two-player test. The membership of the engine
+  session is now read through the pointer at session+0x30 (the first build read it inline and
+  logged garbage), the members of MCC's session come from the engine session itself, and the
+  guessed player and user tables are no longer logged. New in the log: the first bytes of every
+  session member object (to locate its `clientID`) and the state of the graphics-mode switch
+  (on screen, wanted, and the four conditions that make the engine force classic graphics). The
+  watch that was called `remote_idx` was in fact the role flag; it is `role` now, and `remote_idx`
+  is the real one.
 - Build v0.14-h1.1: logging only. The option `h1_log=1` writes the state of Halo 1's co-op glue to
   the log (role, session membership, player and user tables, record counters). Nothing in halo1.dll
   is patched or hooked. The self-test compares the Halo 1 byte signatures with the game's
