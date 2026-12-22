@@ -5,6 +5,19 @@
 Not part of the Halo 2 beta: this branch is where Halo 1 support is being built. It is off by
 default, and the Halo 2 behaviour is that of v0.14 beta.
 
+- Build v0.14-h1.3: the first step of 4-player support, behind `h1_net4=1` (off by default; every
+  player needs the same setting). The co-op glue's transport is replaced by an N-player one
+  (`hq_h1_net.h`, `hq_h1_glue.h`): the host keeps every guest's input and shows the stock code one
+  remote with the guests' combined flags; the record carries the actions of players 2 and 3 after
+  the stock fields; the host sends every guest from the record that guest has not been sent yet;
+  skins go to every other peer. With two players the new transport already does the work (the record
+  then says that players 2 and 3 are absent), so two players can check it before three are let in.
+  Nothing in the simulation is touched yet: the player count, the local player index and MCC's lobby
+  cap still allow two players for Halo 1 (next step). A hook that fails to install, or an exception
+  inside one, leaves the stock transport. Nine hooks in halo1.dll, each guarded by a byte signature;
+  the self-test checks the logic on the stock formats (wire form of an action, side table, combined
+  flags, what a guest is sent, who takes part) and the signatures against the game's halo1.dll.
+  Also: the session block of the log is no longer repeated when a volatile membership field flips.
 - Build v0.14-h1.2: logging only, after the first two-player test. The membership of the engine
   session is now read through the pointer at session+0x30 (the first build read it inline and
   logged garbage), the members of MCC's session come from the engine session itself, and the

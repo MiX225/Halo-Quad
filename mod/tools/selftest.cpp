@@ -23,6 +23,7 @@
 #include "../src/hq_vtlog.h"
 #include "../src/hq_h1_offsets.h"
 #include "../src/hq_h1.h"
+#include "../src/hq_h1_net.h"
 
 typedef BOOL(__stdcall* FnRegister)(HWND, DWORD);
 typedef BOOL(__stdcall* FnQueryToken)(ULONG, PHANDLE);
@@ -440,6 +441,125 @@ static int TestH1() {
     free(img);
     g_h1Img = NULL;
     printf("halo1 self-test: %s (%d failed)\n", fails ? "FAILED" : "passed", fails);
+    return fails;
+}
+
+// The N-player transport's logic on the stock formats (hq_h1_net.h)
+static int TestH1Net() {
+    using namespace hq_h1;
+    int fails = 0;
+    auto check = [&](bool ok, const char* what) {
+        printf("%-4s halo1 net4 %s" "\n", ok ? "ok" : "BAD", what);
+        fails += !ok;
+    };
+    // the RAW input has the engine's layout
+    check(sizeof(Raw) == kRawSize && offsetof(Raw, seq) == 0x30 && offsetof(Raw, pause) == 0x38 &&
+              offsetof(Raw, started) == 0x39 && offsetof(Raw, ack) == 0x3C && offsetof(Raw, mask) == 0x40 &&
+              offsetof(Raw, need) == 0x58,
+          "RAW input layout");
+    check(kRecord == 0x6C && kAction == 0x30 && (kExtSlots & (kExtSlots - 1)) == 0, "record, action and table sizes");
+
+    // an action survives the wire form
+    uint8_t slot[kAction], wire[kAction], back[kAction];
+    for (int i = 0; i < kAction; ++i) slot[i] = (uint8_t)(0x11 * i + 3);
+    memset(wire, 0xEE, kAction);
+    memset(back, 0xEE, kAction);
+    Compact(wire, slot, 2);
+    check(wire[0x1E] == 2 && wire[0x1F] == 0 && wire[0x18] == slot[0x19] && wire[0x1B] == slot[0x1B],
+          "wire action: player index at +0x1E, the byte of +0x19 at +0x18");
+    SlotFrom(back, wire);
+    // +0x1E is the player index the sender writes; +0x18 of the slot does not travel
+    bool same = memcmp(back, slot, 0x18) == 0 && back[0x19] == slot[0x19] && memcmp(back + 0x1A, slot + 0x1A, 4) == 0 &&
+                memcmp(back + 0x20, slot + 0x20, 0x10) == 0 && *(int16_t*)(back + 0x1E) == 2 && back[0x18] == 0xEE;
+    check(same, "action -> wire -> action keeps every carried field");
+    slot[0x19] = 0x80;
+    Compact(wire, slot, 3);
+    check(*(int16_t*)(wire + 0x18) == -128, "a negative byte at +0x19 is sign-extended at +0x18");
+
+    // the side table
+    Net net;
+    NetClear(net);
+    Ext* e = ExtAt(net.ext, 7);
+    e->number = 7;
+    e->valid = 1;
+    check(ExtFind(net.ext, 7) == e && ExtFind(net.ext, 8) == NULL && ExtFind(net.ext, 7 + kExtSlots) == NULL,
+          "a record is found by its number only");
+    e->number = 7 + kExtSlots;
+    check(ExtFind(net.ext, 7) == NULL && ExtFind(net.ext, 7 + kExtSlots) == e, "a new record replaces the old one in its slot");
+
+    // the guests combined
+    memset(net.have, 0, sizeof(net.have));
+    Raw* r1 = (Raw*)net.raw[1];
+    Raw* r2 = (Raw*)net.raw[2];
+    Raw* r3 = (Raw*)net.raw[3];
+    net.have[1] = net.have[2] = net.have[3] = 1;
+    r1->pause = 0; r1->started = 1; r1->ack = 100; r1->need = 120;
+    r2->pause = 1; r2->started = 1; r2->ack = 90;  r2->need = 200;
+    r3->pause = 0; r3->started = 0; r3->ack = 150; r3->need = 91;
+    Unified u;
+    Unify(net, u);
+    check(u.guests == 3 && u.pause == 1 && u.started == 0 && u.ack == 90 && u.need == 91,
+          "pause OR, started AND, smallest acknowledgement");
+    net.have[2] = 0;      // guest 2 left
+    Unify(net, u);
+    check(u.guests == 2 && u.pause == 0 && u.ack == 100 && u.need == 91, "a guest that left does not count");
+    memset(net.have, 0, sizeof(net.have));
+    Unify(net, u);
+    check(u.guests == 0 && u.started == 0 && u.ack == 0, "no guest: not started, nothing acknowledged");
+
+    // what one guest is sent
+    int32_t plan[kPerGuest], next = 0;
+    check(PlanSend(11, 10, 11, 9, plan, &next) == 0 && next == 11, "empty queue: nothing");
+    check(PlanSend(10, 12, 13, 9, plan, &next) == 3 && plan[0] == 10 && plan[1] == 11 && plan[2] == 12 && next == 13,
+          "nothing new: the three oldest again");
+    check(PlanSend(10, 13, 13, 9, plan, &next) == 3 && plan[0] == 13 && plan[1] == 10 && plan[2] == 11 && next == 14,
+          "a new record first, then the oldest");
+    check(PlanSend(10, 19, 11, 9, plan, &next) == 3 && plan[0] == 11 && plan[1] == 12 && plan[2] == 13 && next == 14,
+          "a guest far behind: the next three in order");
+    check(PlanSend(10, 12, 5, 9, plan, &next) == 3 && plan[0] == 10 && next == 13, "behind the queue: from its first record");
+    check(PlanSend(10, 12, 10, 11, plan, &next) == 3 && plan[0] == 12 && plan[1] == 10 && plan[2] == 11 && next == 13,
+          "behind its own acknowledgement: the unconfirmed one, then the oldest");
+    check(PlanSend(10, 12, 12, 9, plan, &next) == 3 && plan[0] == 12 && plan[1] == 10 && plan[2] == 11 && next == 13,
+          "one new record, two old ones");
+    check(PlanSend(5, 300, 301, -1, plan, &next) == 3 && plan[0] == 5 && plan[1] == 6 && plan[2] == 7, "no acknowledgement yet: from the first");
+
+    // who takes part
+    uint32_t flags[8] = {3, 0, 3, 1, 3, 0, 0, 0};
+    int32_t peer[8] = {0, 1, 2, 3, 1, 0, 0, 0};
+    uint32_t mask = 0;
+    check(Peers(flags, peer, 5, 0, &mask) == 2 && mask == 0x6, "joined machines only, the local one not");
+    check(Peers(flags, peer, 5, 2, &mask) == 2 && mask == 0x3, "seen from a guest: the host and the other guest");
+    peer[4] = 9;
+    check(Peers(flags, peer, 5, 0, &mask) == 2 && mask == ((1u << 2) | (1u << 9)), "a peer index is not limited to four");
+
+    // host -> guest: the action of player 2 in the side table comes out as the blob's slot 2
+    NetClear(net);
+    uint8_t blob[4 * kAction];
+    memset(blob, 0, sizeof(blob));
+    for (int i = 0; i < kAction; ++i) blob[2 * kAction + i] = (uint8_t)(0x37 + i);
+    Ext* x = ExtAt(net.ext, 1000);
+    x->number = 1000;
+    x->mask = 4;
+    Compact(x->a2, blob + 2 * kAction, 2);
+    x->valid = 1;
+    uint8_t guestBlob[4 * kAction];
+    memset(guestBlob, 0, sizeof(guestBlob));
+    uint32_t guestMask = 3;
+    const Ext* got = ExtFind(net.ext, 1000);
+    if (got && (got->mask & 4)) SlotFrom(guestBlob + 2 * kAction, got->a2);
+    if (got) guestMask |= got->mask;
+    check(got != NULL && guestMask == 7 && memcmp(guestBlob + 2 * kAction, blob + 2 * kAction, 0x18) == 0 &&
+              guestBlob[2 * kAction + 0x19] == blob[2 * kAction + 0x19] &&
+              memcmp(guestBlob + 2 * kAction + 0x1A, blob + 2 * kAction + 0x1A, 4) == 0 &&
+              memcmp(guestBlob + 2 * kAction + 0x20, blob + 2 * kAction + 0x20, 0x10) == 0,
+          "the guest rebuilds player 2's slot and the mask from the record's number");
+    Ext absent;
+    memset(&absent, 0, sizeof(absent));
+    absent.number = 1001;
+    absent.valid = 1;
+    *ExtAt(net.ext, 1001) = absent;
+    check(ExtFind(net.ext, 1001) != NULL && ExtFind(net.ext, 1001)->mask == 0, "a record of two players carries no mask bits");
+    printf("halo1 net4 self-test: %s (%d failed)" "\n", fails ? "FAILED" : "passed", fails);
     return fails;
 }
 
@@ -1033,6 +1153,7 @@ int wmain(int argc, wchar_t** argv) {
     hookFails += TestVtLog();
     hookFails += TestSync();
     hookFails += TestH1();
+    hookFails += TestH1Net();
     if (argc > 2) hookFails += CheckOffsets(argv[2]);
     if (argc > 3) hookFails += CheckMcc(argv[3]);
     if (argc > 4) hookFails += CheckH1(argv[4]);

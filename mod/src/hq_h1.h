@@ -1,8 +1,8 @@
 // hq_h1.h - Halo 1 (halo1.dll) in HaloQuad. EXPERIMENTAL (branch h1-experimental).
-// What is here now: a read-only view of MCC's 2-player coop glue and of the graphics-mode switch
-// for the log (option h1_log=1). Nothing in halo1.dll is patched or hooked yet: with h1_log=0 the
-// engine is not touched at all, and even with h1_log=1 this file only reads memory from the mod's
-// worker thread. Header-only and free of Windows includes, so the self-test can check it.
+// What is here: a read-only view of MCC's 2-player coop glue and of the graphics-mode switch for
+// the log (option h1_log=1). This file only reads memory from the mod's worker thread; the hooks
+// of the N-player transport (option h1_net4=1) are in hq_h1_glue.h and hq_h1_net.h. Header-only and
+// free of Windows includes, so the self-test can check it.
 #pragma once
 #include <stdint.h>
 #include <stdio.h>
@@ -154,7 +154,6 @@ static inline uint64_t Layout(const State& s) {
     mix((uint64_t)(uint32_t)s.localMachine);
     mix((uint64_t)(uint32_t)s.hostMachine);
     mix((uint64_t)(uint32_t)s.machineCount);
-    mix((uint64_t)(uint32_t)s.joiner);
     mix((uint64_t)(uint32_t)s.mccMembers);
     for (int i = 0; i < kMachines; ++i) {
         mix((uint64_t)(uint32_t)s.peerMachine[i]);

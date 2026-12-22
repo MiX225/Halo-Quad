@@ -28,10 +28,10 @@
 #define H1_MCC_IFACE       0x02E3B9A0   // -> MCC's interface object (0 = not under MCC)
 #define H1_USER_GLOBALS    0x02EA2D90   // UNVERIFIED layout (the log read garbage here on 2026-12-20): player -> user
                                         //   at +4+4p, user -> player at +0xB8+4u (-1 = none)
-#define H1_PLAYERS         0x01C40480   // UNVERIFIED (AlphaRing OFFSET_HALO1_PV_PLAYERS): array object: count +0x20
-                                        //   (u16), index stride +0x22 (u16),
-                                        //   data offset +0x34 (i32); records of 0xC20 bytes from the data:
-                                        //   owner +0x1A, index +0x1B, skin +0xAE (0xF bytes)
+#define H1_PLAYERS         0x01C40480   // the player array: count +0x20 (u16), index stride +0x22 (u16), data
+                                        //   offset +0x34 (i32, from the array object); records of 0xC20 bytes, one
+                                        //   per player: skin +0xAE (0xF bytes) - as the stock coop tick reads it
+                                        //   (FUN_180056770, 2026-12-22); owner +0x1A, index +0x1B not checked
 #define H1_PLAYER_SIZE     0xC20
 #define H1_INPUT_FLAGS     0x02B31C10   // byte +0 input on, +1 .., +2 shared block; user states at +4+4u
 #define H1_GAME_STATE      0x02B236E0   // i32
@@ -74,6 +74,52 @@
 #define H1_GFX_MAP_VALUE   0x02B22748   // i32: 0x261 forces classic
 #define H1_GFX_MAP_FLAGS   0x02B227AC   // i32: bit 2 forces classic
 
+// ---- the N-player transport (hq_h1_net.h, hq_h1_glue.h). What the stock functions are:
+//   dispatcher FUN_1800554b0(sink, sender machine, event index, -, holder): host: a RAW input
+//     becomes "the remote's" state at sink+0x30 and prunes the record queue at sink+0x18; client:
+//     MSG_DET_INPUT goes into the in-order store. holder = {+0 storage, +8 type object}
+//   record build FUN_180ab14e0(blob+0xC): two wire-form actions from the blob's slots 0 and 1 ->
+//     FUN_1800571e0: a 0x6C record {number = DAT_181b7aa70++} into the queue at 0x01BA39E8
+//   encode FUN_180057e00 / decode FUN_180057d50 (type, {storage}, bits): action 0, action 1,
+//     15-bit marker, 32-bit number; an action is a fixed 328-bit field list (FUN_180054510 /
+//     FUN_180054790); the engine's bit streams grow on their own
+//   resender FUN_180055f60: once a tick (DAT_182e3b45c), up to three records, each in its own
+//     event, to the one client; gate FUN_1801d15b0(membership, peer), flush FUN_1801d1b90
+//   tick FUN_180056770: copies the remote state into the remote action, pushes control records,
+//     sends the skins once (1 << (1 - own peer)), applies received skins to player 1 - is_client
+//   engine send FUN_1801cfe60(channel = *(S+0x88), peer mask, event id, {storage, type})
+#define H1N_DISPATCH      0x0554B0
+#define H1N_BUILD          0x0AB14E0
+#define H1N_ENCODE         0x057E00
+#define H1N_DECODE         0x057D50
+#define H1N_POP            0x057100   // FUN_180057100(dest): takes the head record of the in-queue
+#define H1N_RESEND         0x055F60
+#define H1N_TICK           0x056770
+#define H1N_SEND           0x01CFE60
+#define H1N_MERGE          0x0AB1324   // FUN_180ab1324(blob+0xC, &mask): fills slots 0..1
+#define H1N_MERGE_CALL     0x0C86018   // `lea rcx,[rsi+0Ch]; call FUN_180ab1324` in the simulation
+#define H1N_MERGE_AFTER    0x0C86021   // the instruction after that call
+#define H1N_ACTION_ENC     0x054510   // (wire action, bits)
+#define H1N_ACTION_DEC     0x054790   // (wire action, bits)
+#define H1N_BITS_WRITE     0x054140   // (bits, value, count)
+#define H1N_BITS_READ      0x054210   // (bits, u32* out, count)
+#define H1N_GATE           0x01D15B0
+#define H1N_FLUSH          0x01D1B90
+#define H1N_ERASE          0x058CA0   // (queue {data, count}, index, how many)
+#define H1N_TYPE_REC       0x01BA39B8   // type objects: +0 vtable; vtable[0] = new storage,
+#define H1N_TYPE_RAW       0x01BA3A58   //   [3] = free (type, &storage), [7] = storage (type, holder)
+#define H1N_TYPE_SKINS     0x01BA3A68
+#define H1N_PAYLOAD_GET    0x0577B0   // `mov rax,[rdx]; ret`: what all three vtables keep in slot 7
+#define H1N_OUT_QUEUE      0x01BA39E8   // host: {+0 data, +8 count, +0xC capacity} of 0x6C records
+#define H1N_OUT_BASE       0x01BA3A34   // i32: number of the queue's first record when it was reset
+#define H1N_FLOW_FLAG      0x02E3B45C   // u8: the resender ran since the tick cleared it
+#define H1N_FLOW_OK        0x02E3B468   // i32: fewer than 0x40 records wait for an acknowledgement
+#define H1N_FLUSHED        0x01B7AC4C   // i32: the resender stores -1 after every flush
+#define H1N_EVENT_TABLE    0x02ED9988   // -> table; event id of index e at +8 + e*0x10
+#define H1N_SEND_RET_RAW   0x0562BF   // where FUN_180056420 returns to after FUN_1801cfe60
+#define H1N_SEND_RET_SKINS 0x05671D   // ... the tick's skins send
+#define H1N_SKINS_DATA     0x01BE96E8   // 0xF bytes: the skins of MSG_SKINS_DATA (stock: the other player's)
+
 // ---- code and data signatures: the first eight bytes at the address. Any mismatch means another
 // build: the Halo 1 code of the mod must then stay off. Code rows are the functions the N-player
 // glue will hook (names in braces = what they do in the stock game).
@@ -102,5 +148,18 @@ static const H1Sig kH1Sigs[] = {
     {"event name RAW",     0x17EE718, {0x4d, 0x53, 0x47, 0x5f, 0x52, 0x41, 0x57, 0x5f}},   // "MSG_RAW_"
     {"event name DET",     0x17EE728, {0x4d, 0x53, 0x47, 0x5f, 0x44, 0x45, 0x54, 0x5f}},   // "MSG_DET_"
     {"journal mode = 1",   0x1B7B630, {0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00}},
+    // the N-player transport
+    {"action decode",      0x054790, {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x74}},   // FUN_180054790
+    {"bits write",         0x054140, {0x48, 0x83, 0xec, 0x28, 0x45, 0x8b, 0xd0, 0x4c}},   // FUN_180054140
+    {"bits read",          0x054210, {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x74}},   // FUN_180054210
+    {"record pop",         0x057100, {0x40, 0x53, 0x48, 0x81, 0xec, 0xa0, 0x00, 0x00}},   // FUN_180057100
+    {"queue erase",        0x058CA0, {0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83}},   // FUN_180058ca0
+    {"send gate",          0x01D15B0, {0x48, 0x89, 0x5c, 0x24, 0x18, 0x48, 0x89, 0x6c}},   // FUN_1801d15b0
+    {"flush",              0x01D1B90, {0x48, 0x8b, 0xc4, 0x56, 0x57, 0x41, 0x54, 0x41}},   // FUN_1801d1b90
+    {"merge call",         0x0C86018, {0x48, 0x8d, 0x4e, 0x0c, 0xe8, 0x03, 0xb3, 0xe2}},   // lea rcx,[rsx+0Ch]; call FUN_180ab1324
+    {"raw type vtable",    0x1BA3A58, {0x18, 0xe8, 0x7e, 0x81, 0x01, 0x00, 0x00, 0x00}},   // -> vtable 0x1817EE818
+    {"skins type vtable",  0x1BA3A68, {0x08, 0xea, 0x7e, 0x81, 0x01, 0x00, 0x00, 0x00}},   // -> vtable 0x1817EEA08
+    {"raw send call",      0x0562BA, {0xe8, 0xa1, 0x9b, 0x17, 0x00, 0xff, 0xc5, 0x41}},   // call FUN_1801cfe60 in FUN_180056420
+    {"skins send call",    0x056718, {0xe8, 0x43, 0x97, 0x17, 0x00, 0x48, 0x8b, 0x05}},   // call FUN_1801cfe60 in FUN_180056770
 };
 #define H1_SIG_COUNT (sizeof(kH1Sigs) / sizeof(kH1Sigs[0]))

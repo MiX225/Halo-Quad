@@ -37,7 +37,12 @@
 //                       to 4 players; stock it allows 2, without asking careerdb.xml (three bytes)
 //   mcc_log=1           log the shell's message boxes and launch errors (two inline hooks)
 //   h1_log=0            EXPERIMENT (branch h1-experimental): the state of Halo 1's coop glue in the
-//                       log. Read-only: nothing in halo1.dll is patched or hooked yet (hq_h1.h)
+//                       log (read-only)
+//   h1_net4=0           EXPERIMENT: Halo 1's coop transport carries four players (hq_h1_net.h,
+//                       hq_h1_glue.h): hooks in halo1.dll, installed only when every signature in
+//                       hq_h1_offsets.h matches. With two players it already replaces the stock
+//                       transport, so that two players can check it; the simulation is not touched.
+//                       Every player needs the same setting.
 //
 // All offsets are for MCC build tag 2025.08.16.178512.1 (halo2.dll image base 0x180000000).
 // Every write is guarded by a check of the expected original bytes, so on another build the patch
@@ -77,6 +82,7 @@ static int g_optMccLog = 1;        // log MCC's message boxes and launch errors
 static int g_optBigSync = 1;       // halo2: a synchronous message too big for one datagram goes in fragments, not lost
 static int g_optSyncBlocks = 1;    // halo2: players 3..4 and the events of a tick reach every guest (hq_sync.h)
 static int g_optH1Log = 0;         // halo1 (experimental): the state of the coop glue in the log, read-only
+static int g_optH1Net = 0;         // halo1 (experimental): the N-player transport of the coop glue (h1_net4)
 
 static ULONGLONG NowMs() { return GetTickCount64() - g_t0; }
 
@@ -2326,11 +2332,14 @@ static size_t ImageSize(const uint8_t* base) {
     return nt->OptionalHeader.SizeOfImage;
 }
 
+#include "hq_h1_glue.h"
+
 static void OnLoaded(Engine& e) {
     IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)e.base;
     IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)((uint8_t*)e.base + dos->e_lfanew);
     Log("%s loaded: base %p, size %#x, timestamp %#x", e.name, e.base, nt->OptionalHeader.SizeOfImage,
         nt->FileHeader.TimeDateStamp);
+    if (!e.patchH2) H1InstallNet((uint8_t*)e.base);
     if (e.patchH2 && g_optH2Patch) {
         WrByte((uint8_t*)e.base + H2_PLAYER_COUNT_IMM, H2_OLD_PLAYER_COUNT[0], H2_NEW_PLAYER_COUNT[0],
                "h2 player count 2 -> 4");
@@ -2382,7 +2391,8 @@ static void OnLoaded(Engine& e) {
     }
 }
 
-// halo1 (experimental): the glue is only read, from this thread; nothing is written or hooked
+// halo1 (experimental): the log reads the glue from the worker thread (hq_h1.h); with h1_net4=1 the
+// hooks of the N-player transport run on the engine thread (hq_h1_glue.h)
 static bool HqH1Read(const void* addr, void* out, size_t n) { return Rd(addr, out, n); }
 
 #pragma warning(push)
@@ -2406,6 +2416,7 @@ static DWORD WINAPI Worker(void*) {
                 Poll(e);
                 if (!e.patchH2 && g_optH1Log) {
                     hq_h1::Dump(HqH1Read, Log, (uint64_t)e.base, NowMs());
+                    H1NetLog();
                 }
                 if (e.patchH2) {
                     DumpH2Players(e);
@@ -2456,6 +2467,7 @@ static void LoadOptions() {
     g_optMccCap = GetPrivateProfileIntW(L"haloquad", L"mcc_campaign_cap", 1, path) != 0;
     g_optMccLog = GetPrivateProfileIntW(L"haloquad", L"mcc_log", 1, path) != 0;
     g_optH1Log = GetPrivateProfileIntW(L"haloquad", L"h1_log", 0, path) != 0;
+    g_optH1Net = GetPrivateProfileIntW(L"haloquad", L"h1_net4", 0, path) != 0;
 }
 
 // ------------------------------------------------------------------ WTSAPI32 proxy
@@ -2537,11 +2549,11 @@ static BOOL CALLBACK StartOnce(PINIT_ONCE, PVOID, PVOID*) {
     GetModuleFileNameW((HMODULE)&__ImageBase, self, MAX_PATH);
     g_mccBase = (const uint8_t*)GetModuleHandleW(L"MCC-Win64-Shipping.exe");
     g_mccEnd = g_mccBase ? g_mccBase + ImageSize(g_mccBase) : NULL;
-    Log("---- HaloQuad v0.14-h1.2 start (experimental Halo 1 branch): %ws (h2_patch=%d poll_ms=%d h2_fake_players=%d h2_fake_mode=%d "
+    Log("---- HaloQuad v0.14-h1.3 start (experimental Halo 1 branch): %ws (h2_patch=%d poll_ms=%d h2_fake_players=%d h2_fake_mode=%d "
         "h2_fake_network=%d h2_quit_to_mcc=%d h2_netlog=%d h2_ifacelog=%d h2_one_link=%d h2_big_sync=%d "
-        "h2_sync_blocks=%d mcc_campaign_cap=%d mcc_log=%d h1_log=%d)", self,
+        "h2_sync_blocks=%d mcc_campaign_cap=%d mcc_log=%d h1_log=%d h1_net4=%d)", self,
         g_optH2Patch, g_optPollMs, g_optFakePlayers, g_optFakeMode, g_optFakeNetwork, g_optQuitToMcc, g_optNetLog,
-        g_optIfaceLog, g_optOneLink, g_optBigSync, g_optSyncBlocks, g_optMccCap, g_optMccLog, g_optH1Log);
+        g_optIfaceLog, g_optOneLink, g_optBigSync, g_optSyncBlocks, g_optMccCap, g_optMccLog, g_optH1Log, g_optH1Net);
     if (g_mccBase) {
         Log("mcc loaded: base %p, size %#zx", g_mccBase, ImageSize(g_mccBase));
     } else {
