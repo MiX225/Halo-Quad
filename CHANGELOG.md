@@ -18,6 +18,20 @@ default, and the Halo 2 behaviour is that of v0.14 beta.
   the self-test checks the logic on the stock formats (wire form of an action, side table, combined
   flags, what a guest is sent, who takes part) and the signatures against the game's halo1.dll.
   Also: the session block of the log is no longer repeated when a volatile membership field flips.
+- Build v0.14-h1.4: fixes of v0.14-h1.3, which never ran in the game (three test rounds went to
+  the stock transport). Its build check compared three signature rows that hold addresses with the
+  bytes of the file; the loader moves such addresses with the image, so the check refused on every
+  machine (`halo1 net4: NOT installed - "record factory" differs`). The rows are marked now and
+  the check against the running game moves them too. Two more faults found by reading the hooks
+  against the decompiled stock code: the host wrote the side table entry of a record after the
+  stock builder had already handed the record to the resender and so to the encoding (the first
+  transmission of every record went out without the actions of players 2 and 3), and a guest sent
+  its skins to the other guests instead of the host. Also: the guest a message came from is read
+  as the int the engine passes, and with one guest it is that guest whatever the argument says.
+  The self-test now maps the real halo1.dll at another base with the relocations applied, runs
+  the installer on it (nine hooks on the real prologue bytes) and drives the hooks' bodies with a
+  mock of the stock functions for two, three and four players; it fails with either of the two
+  faults put back.
 - Build v0.14-h1.2: logging only, after the first two-player test. The membership of the engine
   session is now read through the pointer at session+0x30 (the first build read it inline and
   logged garbage), the members of MCC's session come from the engine session itself, and the

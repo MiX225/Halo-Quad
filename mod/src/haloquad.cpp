@@ -2549,7 +2549,7 @@ static BOOL CALLBACK StartOnce(PINIT_ONCE, PVOID, PVOID*) {
     GetModuleFileNameW((HMODULE)&__ImageBase, self, MAX_PATH);
     g_mccBase = (const uint8_t*)GetModuleHandleW(L"MCC-Win64-Shipping.exe");
     g_mccEnd = g_mccBase ? g_mccBase + ImageSize(g_mccBase) : NULL;
-    Log("---- HaloQuad v0.14-h1.3 start (experimental Halo 1 branch): %ws (h2_patch=%d poll_ms=%d h2_fake_players=%d h2_fake_mode=%d "
+    Log("---- HaloQuad v0.14-h1.4 start (experimental Halo 1 branch): %ws (h2_patch=%d poll_ms=%d h2_fake_players=%d h2_fake_mode=%d "
         "h2_fake_network=%d h2_quit_to_mcc=%d h2_netlog=%d h2_ifacelog=%d h2_one_link=%d h2_big_sync=%d "
         "h2_sync_blocks=%d mcc_campaign_cap=%d mcc_log=%d h1_log=%d h1_net4=%d)", self,
         g_optH2Patch, g_optPollMs, g_optFakePlayers, g_optFakeMode, g_optFakeNetwork, g_optQuitToMcc, g_optNetLog,

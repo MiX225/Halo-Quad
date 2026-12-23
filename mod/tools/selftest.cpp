@@ -25,6 +25,708 @@
 #include "../src/hq_h1.h"
 #include "../src/hq_h1_net.h"
 
+// ================================================================================================
+// The N-player transport's hooks (hq_h1_glue.h) run in this process against a mock of the engine
+// written from the decompiled stock functions. halo1.dll itself is mapped the way the loader maps
+// it - at another base, with the relocations applied - so H1InstallNet runs for real: the
+// signature rows that hold addresses, the three event type objects, nine hooks on the real
+// prologue bytes. Needs the file as the fourth argument.
+// ================================================================================================
+static int g_optH1Net = 1;
+static void Log(const char* fmt, ...);
+#include "../src/hq_h1_glue.h"
+
+static char g_h1Log[96][200];
+static int g_h1LogCount;
+static void Log(const char* fmt, ...) {
+    if (g_h1LogCount >= 96) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_h1Log[g_h1LogCount++], sizeof(g_h1Log[0]), fmt, ap);
+    va_end(ap);
+}
+static int H1Logged(const char* needle) {
+    int n = 0;
+    for (int i = 0; i < g_h1LogCount; ++i)
+        if (strstr(g_h1Log[i], needle)) ++n;
+    return n;
+}
+
+// The file as the loader maps it: sections at their virtual addresses, and every 64-bit address
+// inside the image moved by the distance between the preferred and the actual base.
+static uint8_t* MapImageLikeLoader(const uint8_t* d) {
+    const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)d;
+    const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(d + dos->e_lfanew);
+    const size_t size = nt->OptionalHeader.SizeOfImage;
+    uint8_t* m = (uint8_t*)VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    if (!m) return NULL;
+    memcpy(m, d, nt->OptionalHeader.SizeOfHeaders);
+    const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        const size_t n = sec[i].SizeOfRawData < sec[i].Misc.VirtualSize ? sec[i].SizeOfRawData : sec[i].Misc.VirtualSize;
+        memcpy(m + sec[i].VirtualAddress, d + sec[i].PointerToRawData, n);
+    }
+    const uint64_t delta = (uint64_t)(uintptr_t)m - nt->OptionalHeader.ImageBase;
+    const IMAGE_DATA_DIRECTORY dd = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+    const uint8_t* p = m + dd.VirtualAddress;
+    const uint8_t* end = p + dd.Size;
+    while (p + 8 <= end) {
+        const uint32_t page = *(const uint32_t*)p, bytes = *(const uint32_t*)(p + 4);
+        if (bytes < 8) break;
+        for (uint32_t i = 8; i + 2 <= bytes; i += 2) {
+            const uint16_t e = *(const uint16_t*)(p + i);
+            if ((e >> 12) == IMAGE_REL_BASED_DIR64) *(uint64_t*)(m + page + (e & 0xFFF)) += delta;
+        }
+        p += bytes;
+    }
+    return m;
+}
+
+// ---- the mock engine ------------------------------------------------------------------------
+struct H1TBits {                          // a bit stream, as the engine's events use it
+    uint8_t data[1024];
+    int pos;                              // bits
+    void Put(uint32_t v, int n) {
+        for (int i = 0; i < n; ++i, v >>= 1, ++pos)
+            if (v & 1) data[pos >> 3] |= (uint8_t)(1u << (pos & 7));
+    }
+    void PutBytes(const void* p, int n) {
+        const uint8_t* b = (const uint8_t*)p;
+        for (int i = 0; i < n; ++i) Put(b[i], 8);
+    }
+    uint32_t Get(int n) {
+        uint32_t v = 0;
+        for (int i = 0; i < n; ++i, ++pos) v |= (uint32_t)((data[pos >> 3] >> (pos & 7)) & 1) << i;
+        return v;
+    }
+    void GetBytes(void* p, int n) {
+        uint8_t* b = (uint8_t*)p;
+        for (int i = 0; i < n; ++i) b[i] = (uint8_t)Get(8);
+    }
+    void Align() { pos = (pos + 7) & ~7; }
+};
+// FUN_180054140 / FUN_180054210: "count" is the number of values; the bits written are those of
+// the next power of two, plus one when that power equals the count (2 -> 2 bits, 15 -> 4, 32 -> 6)
+static int BitsOf(uint32_t count) {
+    if (count == 0) return 8;
+    uint32_t p = 1;
+    int n = 0;
+    while (p < count) p <<= 1;
+    while ((1u << n) < p) ++n;
+    return n + (p <= count ? 1 : 0);
+}
+struct H1TSent { uint32_t mask; int id; H1TBits bits; };
+static H1TSent g_h1Sent[64];               // what the host handed to the engine (outlives the world)
+static struct {
+    int role;                             // 0 = host, else the local peer
+    uint8_t* queue;                       // host: the out-queue of 0x6C records (the glue's own pointer)
+    uint8_t* inQueue; int inCount;        // guest: records ready for the simulation
+    uint8_t seenRaw[hq_h1::kRawSize];     // what the stock RAW branch was handed
+    int sentCount, built, dispatched, pops, ticks, flushes, gates, gateOpen, lastGate, badToken, tickFlag;
+} g_m;
+
+static void MockErase(void* queue, int32_t index, int32_t n) {     // FUN_180058ca0(queue, index, n)
+    uint8_t** data = (uint8_t**)queue;
+    int32_t* count = (int32_t*)((uint8_t*)queue + 8);
+    memmove(*data + (size_t)index * hq_h1::kRecord, *data + (size_t)(index + n) * hq_h1::kRecord,
+            (size_t)(*count - index - n) * hq_h1::kRecord);
+    *count -= n;
+}
+
+// FUN_1800554b0, RAW branch of the host: a newer input becomes "the remote's" state at sink+0x30
+// and prunes the record queue at sink+0x18 of everything it acknowledges
+static int64_t MockDispatch(void* sink, int64_t sender, int32_t ev, int64_t, void* holder) {
+    ++g_m.dispatched;
+    (void)sender;
+    if (ev != 1 || g_m.role != 0) return 0;
+    const hq_h1::Raw* r = (const hq_h1::Raw*)*(void**)holder;
+    memcpy(g_m.seenRaw, r, sizeof(g_m.seenRaw));
+    uint8_t* s = (uint8_t*)sink;
+    if (*(int32_t*)(s + 0x60) < r->seq) {
+        memcpy(s + 0x30, r, 0x58);
+        int32_t* count = (int32_t*)(s + 0x20);
+        for (int32_t i = *count - 1; i >= 0; --i)
+            if (*(int32_t*)(*(uint8_t**)(s + 0x18) + (size_t)i * hq_h1::kRecord + 0x64) <= r->ack) MockErase(s + 0x18, i, 1);
+    }
+    return 1;
+}
+
+// FUN_180ab14e0 + FUN_1800571e0 (host): the blob's slots 0 and 1 become a record with the next
+// number, the record goes into the queue, and the resender runs at once
+static void MockBuild(uint8_t* slots) {
+    ++g_m.built;
+    if (g_m.role != 0) return;
+    uint8_t rec[hq_h1::kRecord];
+    memset(rec, 0, sizeof(rec));
+    hq_h1::Compact(rec, slots, 0);
+    hq_h1::Compact(rec + hq_h1::kAction, slots + hq_h1::kAction, 1);
+    *(int32_t*)(rec + 0x64) = *(int32_t*)H1nAt(H1_DET_FRAME);
+    ++*(int32_t*)H1nAt(H1_DET_FRAME);
+    ++*(int32_t*)H1nAt(H1_DET_SEQ);
+    int32_t* count = (int32_t*)H1nAt(H1N_OUT_QUEUE + 8);
+    memcpy(g_m.queue + (size_t)*count * hq_h1::kRecord, rec, hq_h1::kRecord);
+    ++*count;
+    ((uint8_t (*)())H1nAt(H1N_RESEND))();                           // through the patched entry
+}
+
+// FUN_180057e00: action 0, action 1, the marker as 4 bits (count 15), the number as 32 raw bits
+static void MockEncode(void*, void** storage, void* bits) {
+    const uint8_t* rec = *(const uint8_t**)storage;
+    g_h1n.actionEnc((void*)rec, bits, NULL);
+    g_h1n.actionEnc((void*)(rec + hq_h1::kAction), bits, NULL);
+    g_h1n.bitsWrite(bits, *(const uint32_t*)(rec + 0x60), 15);
+    ((H1TBits*)bits)->Put(*(const uint32_t*)(rec + 0x64), 32);
+}
+
+// FUN_180057d50: the same fields back into a new storage
+static void MockDecode(void*, void* bits, void** storage) {
+    uint8_t* rec = (uint8_t*)calloc(1, hq_h1::kRecord);
+    *storage = rec;
+    g_h1n.actionDec(rec, bits);
+    g_h1n.actionDec(rec + hq_h1::kAction, bits);
+    g_h1n.bitsRead(bits, (uint32_t*)(rec + 0x60), 15);
+    *(uint32_t*)(rec + 0x64) = ((H1TBits*)bits)->Get(32);
+}
+
+// FUN_1801cfe60 for the kind of event the glue sends: the event index, the type's encoding, then
+// the padding to a byte that the receiver skips after the type's decoding
+static void MockSend(void*, uint32_t peerMask, int32_t id, void* event) {
+    if (g_m.sentCount >= 64) return;
+    H1TSent& s = g_h1Sent[g_m.sentCount++];
+    s.mask = peerMask;
+    s.id = id;
+    memset(&s.bits, 0, sizeof(s.bits));
+    s.bits.Put((uint32_t)(id - 100), 8);
+    ((void (*)(void*, void*, void*))H1nAt(H1N_ENCODE))(((void**)event)[1], event, &s.bits);
+    s.bits.Align();
+}
+
+static int64_t MockPop(void* dest) {                                 // FUN_180057100 (client)
+    if (!g_m.inCount) return 0;
+    memcpy(dest, g_m.inQueue, hq_h1::kRecord);
+    memmove(g_m.inQueue, g_m.inQueue + hq_h1::kRecord, (size_t)(g_m.inCount - 1) * hq_h1::kRecord);
+    --g_m.inCount;
+    ++g_m.pops;
+    return 1;
+}
+static int64_t MockTick() {
+    ++g_m.ticks;
+    g_m.tickFlag = *H1nAt(H1_SKINS_HAVE);
+    *H1nAt(H1N_FLOW_FLAG) = 0;                                       // the stock tick lets the resender run again
+    return 1;
+}
+static uint8_t MockResend() { return 0; }
+static int64_t MockGate(void*, int32_t peer) { ++g_m.gates; g_m.lastGate = peer; return g_m.gateOpen; }
+static void MockFlush(void*) { ++g_m.flushes; }
+static void MockBitsWrite(void* bits, uint32_t value, uint32_t count) { ((H1TBits*)bits)->Put(value, BitsOf(count)); }
+static void MockBitsRead(void* bits, uint32_t* out, uint32_t count) { *out = ((H1TBits*)bits)->Get(BitsOf(count)); }
+static void MockActionEnc(void* wire, void* bits, void*) {
+    ((H1TBits*)bits)->Put(1, 1);                                     // a token the decoder must see
+    ((H1TBits*)bits)->PutBytes(wire, hq_h1::kAction);
+}
+static void MockActionDec(void* wire, void* bits) {
+    H1TBits* b = (H1TBits*)bits;
+    if (b->Get(1) != 1) ++g_m.badToken;
+    b->GetBytes(wire, hq_h1::kAction);
+}
+// the vtable of an event type: [0] creates a storage, [3] frees it, [7] hands out the payload
+static void MockCreate(void*, void** storage) { *storage = calloc(1, hq_h1::kRecord); }
+static void MockFree(void*, void** storage) { free(*storage); *storage = NULL; }
+
+typedef int64_t (*FnH1Dispatch)(void*, int64_t, int32_t, int64_t, void*);
+typedef void (*FnH1Build)(uint8_t*);
+typedef void (*FnH1Decode)(void*, void*, void**);
+typedef int64_t (*FnH1Pop)(void*);
+typedef int64_t (*FnH1Tick)();
+typedef uint8_t (*FnH1Resend)();
+
+static uint8_t g_wS[0x100], g_wM[0x200], g_wMachines[4 * H1M_MACHINE_SIZE], g_wEvents[0x80];
+static uint8_t g_wQueue[64 * hq_h1::kRecord], g_wIn[8 * hq_h1::kRecord];
+static uint8_t* g_wImg;
+static hq_h1::Raw g_wRaw[4];              // the guests' RAW inputs, as their machines would send them
+
+// A game of `machines` players seen by `role` (0 = host): machine indices follow peer indices
+static void H1World(int role, int machines) {
+    uint8_t* img = g_wImg;
+    memset(g_wS, 0, sizeof(g_wS));
+    memset(g_wM, 0, sizeof(g_wM));
+    memset(g_wMachines, 0, sizeof(g_wMachines));
+    memset(g_wEvents, 0, sizeof(g_wEvents));
+    memset(g_wQueue, 0, sizeof(g_wQueue));
+    memset(g_wIn, 0, sizeof(g_wIn));
+    memset(&g_m, 0, sizeof(g_m));
+    g_m.role = role;
+    g_m.queue = g_wQueue;
+    g_m.inQueue = g_wIn;
+    g_m.gateOpen = 1;
+    *(void**)(img + H1_SESSION) = g_wS;
+    *(void**)(g_wS + 0x30) = g_wM;
+    *(int32_t*)(g_wM + H1M_LOCAL) = role;
+    *(int32_t*)(g_wM + H1M_HOST) = 0;
+    *(void**)(g_wM + H1M_MACHINES) = g_wMachines;
+    *(int32_t*)(g_wM + H1M_COUNT) = machines;
+    for (int m = 0; m < machines; ++m) {
+        *(uint32_t*)(g_wMachines + m * H1M_MACHINE_SIZE) = 3;        // valid and joined
+        *(int32_t*)(g_wMachines + m * H1M_MACHINE_SIZE + 8) = m;     // its peer
+    }
+    *(int32_t*)(img + H1_IS_CLIENT) = role;
+    *(int16_t*)(img + H1_PLAYER_COUNT) = (int16_t)machines;
+    *(int32_t*)(img + H1_EV_RAW) = 1;
+    *(int32_t*)(img + H1_EV_DET) = 2;
+    *(int32_t*)(img + H1_EV_SKINS) = 3;
+    *(void**)(img + H1N_EVENT_TABLE) = g_wEvents;
+    for (int ev = 0; ev < 4; ++ev) *(int32_t*)(g_wEvents + 8 + ev * 0x10) = 100 + ev;
+    *(void**)(g_wS + 0x88) = (void*)(uintptr_t)0x11223344;          // the channel
+    // the glue's state. The sink is 0x18 bytes before its out-queue (in the engine: 181ba39d0)
+    memset(img + H1N_OUT_QUEUE - 0x18, 0, 0x18);
+    *(uint8_t**)(img + H1N_OUT_QUEUE) = g_wQueue;
+    *(int32_t*)(img + H1N_OUT_QUEUE + 8) = 0;
+    *(int32_t*)(img + H1N_OUT_QUEUE + 12) = 64;
+    *(int32_t*)(img + H1N_OUT_BASE) = 0;
+    *(int32_t*)(img + H1_DET_FRAME) = 0;
+    *(int32_t*)(img + H1_DET_SEQ) = 0;
+    *(uint8_t*)(img + H1N_FLOW_FLAG) = 0;
+    *(int32_t*)(img + H1N_FLOW_OK) = 0;
+    *(int32_t*)(img + H1N_FLUSHED) = 0;
+    *(uint8_t*)(img + H1_SKINS_HAVE) = 0;
+    // the player array: four records right behind the array object
+    uint8_t* players = img + H1_PLAYERS;
+    memset(players, 0, 0x40 + 4 * H1_PLAYER_SIZE);
+    *(int16_t*)(players + 0x20) = 4;
+    *(int16_t*)(players + 0x22) = H1_PLAYER_SIZE;
+    *(int32_t*)(players + 0x34) = 0x40;
+    g_h1n.net.active = 0;                                           // a new session begins
+    g_h1n.failed = 0;
+}
+
+static void H1CraftRaw(hq_h1::Raw& r, int p, uint8_t pause, uint8_t started, int32_t ack) {
+    memset(&r, 0, sizeof(r));
+    for (int i = 0; i < hq_h1::kAction; ++i) r.action[i] = (uint8_t)(0x10 * p + i);
+    r.seq = 100 + p;
+    r.pause = pause;
+    r.started = started;
+    r.ack = ack;
+    r.need = ack;
+    r.x34 = ack - 1;                          // FUN_180056420: its consumed counter, less one
+}
+
+// What a guest makes of a record the host sent: through the patched decode entry
+static void H1ReadSent(const FnH1Decode decode, int index, uint8_t* rec) {
+    H1TBits bits = g_h1Sent[index].bits;
+    bits.pos = 8;                                                    // behind the event index
+    void* holder[2] = {NULL, g_wImg + H1N_TYPE_REC};
+    decode(holder[1], &bits, holder);
+    if (!holder[0]) {
+        memset(rec, 0, hq_h1::kRecord);
+        return;
+    }
+    memcpy(rec, holder[0], hq_h1::kRecord);
+    free(holder[0]);
+}
+
+static int TestH1Glue(const wchar_t* path) {
+    int fails = 0;
+    FILE* f = _wfopen(path, L"rb");
+    if (!f) {
+        printf("cannot open %ws (error %lu)\n", path, GetLastError());
+        return 1;
+    }
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t* d = (uint8_t*)malloc((size_t)size);
+    if (!d || fread(d, 1, (size_t)size, f) != (size_t)size) {
+        printf("cannot read %ws\n", path);
+        free(d);
+        fclose(f);
+        return 1;
+    }
+    fclose(f);
+    uint8_t* img = MapImageLikeLoader(d);
+    free(d);
+    if (!img) {
+        printf("halo1 transport self-test: no memory for the image\n");
+        return 1;
+    }
+    g_wImg = img;
+    const uint64_t base = (uint64_t)(uintptr_t)img;
+    printf("halo1 transport self-test: halo1.dll mapped at %llx (%s)\n", (unsigned long long)base,
+           base == 0x180000000ull ? "THE PREFERRED BASE: the address rows are not tested here"
+                                  : "another base, relocated as the loader does it");
+
+    // 1. the build check against the loaded image: every row matches; with an address row left as
+    //    the file has it (v0.14-h1.3 compared them like that) it refuses - that cost a test round
+    const H1Sig* diff = H1SigDiff(img);
+    if (diff) {
+        printf("FAIL signature check: \"%s\" differs in the relocated image\n", diff->what);
+        ++fails;
+    }
+    if (base != 0x180000000ull) {
+        int moved = 0;
+        for (size_t i = 0; i < H1_SIG_COUNT; ++i) {
+            const H1Sig& s = kH1Sigs[i];
+            if (!s.va) continue;
+            uint8_t was[8];
+            memcpy(was, img + s.rva, 8);
+            *(uint64_t*)was -= base - 0x180000000ull;               // what the file has there
+            memcpy(img + s.rva, was, 8);
+            const H1Sig* again = H1SigDiff(img);
+            if (!again || strcmp(again->what, s.what) != 0) {
+                printf("FAIL signature check: address row \"%s\" unmoved is not reported\n", s.what);
+                ++fails;
+            }
+            *(uint64_t*)was += base - 0x180000000ull;
+            memcpy(img + s.rva, was, 8);
+            ++moved;
+        }
+        if (moved != 3) {
+            printf("FAIL signature check: %d address rows, expected 3\n", moved);
+            ++fails;
+        }
+    }
+
+    // 2. the installer, for real: every signature row, the three type objects, nine hooks
+    void (*savedHookLog)(const char*, ...) = HqHookLog;
+    HqHookLog = Log;
+    g_h1LogCount = 0;
+    g_optH1Net = 0;
+    H1InstallNet(img);
+    if (g_h1n.installed || g_h1LogCount != 0 || *(uint8_t*)(img + H1N_DISPATCH) != 0x4C) {
+        printf("FAIL installer: h1_net4=0 must leave halo1.dll alone\n");
+        ++fails;
+    }
+    g_optH1Net = 1;
+    H1InstallNet(img);
+    const int installed = H1Logged("installed at");
+    if (!g_h1n.installed || installed != (int)H1N_HOOK_COUNT || g_h1LogCount != installed) {
+        printf("FAIL installer: installed = %d, %d hook lines of %d, %d lines in all\n", g_h1n.installed, installed,
+               (int)H1N_HOOK_COUNT, g_h1LogCount);
+        for (int i = 0; i < g_h1LogCount; ++i) printf("   %s\n", g_h1Log[i]);
+        ++fails;
+    }
+    for (size_t i = 0; i < H1N_HOOK_COUNT; ++i) {
+        if (*(uint8_t*)(img + kH1nHooks[i].rva) != 0xE9) {
+            printf("FAIL installer: %s has no jump\n", kH1nHooks[i].what);
+            ++fails;
+        }
+    }
+    HqHookLog = savedHookLog;
+    if (fails) {
+        printf("halo1 transport self-test: FAILED (the hooks are not in)\n");
+        VirtualFree(img, 0, MEM_RELEASE);
+        return fails;
+    }
+
+    // 3. the hooks' bodies with the mock engine behind the trampolines and the engine functions
+    g_h1n.dispatch = MockDispatch;
+    g_h1n.build = MockBuild;
+    g_h1n.encode = MockEncode;
+    g_h1n.decode = MockDecode;
+    g_h1n.pop = MockPop;
+    g_h1n.tick = MockTick;
+    g_h1n.send = MockSend;
+    g_h1n.resend = MockResend;
+    g_h1n.actionEnc = MockActionEnc;
+    g_h1n.actionDec = MockActionDec;
+    g_h1n.bitsWrite = MockBitsWrite;
+    g_h1n.bitsRead = MockBitsRead;
+    g_h1n.gate = MockGate;
+    g_h1n.flush = MockFlush;
+    g_h1n.erase = MockErase;
+    // the record type's storage comes from the mock (the engine's allocator is not running)
+    void** recVtable = *(void***)(img + H1N_TYPE_REC);
+    recVtable[0] = (void*)MockCreate;
+    recVtable[3] = (void*)MockFree;
+    uint8_t* const sink = img + H1N_OUT_QUEUE - 0x18;               // the dispatcher's first argument
+    void* holder[2];
+    const FnH1Dispatch dispatch = (FnH1Dispatch)(void*)H1nAt(H1N_DISPATCH);
+    const FnH1Build build = (FnH1Build)(void*)H1nAt(H1N_BUILD);
+    const FnH1Decode decode = (FnH1Decode)(void*)H1nAt(H1N_DECODE);
+    const FnH1Pop pop = (FnH1Pop)(void*)H1nAt(H1N_POP);
+    const FnH1Tick tick = (FnH1Tick)(void*)H1nAt(H1N_TICK);
+    const FnH1Resend resend = (FnH1Resend)(void*)H1nAt(H1N_RESEND);
+    int32_t* const queued = (int32_t*)(img + H1N_OUT_QUEUE + 8);
+    uint8_t* const players = img + H1_PLAYERS + 0x40;
+    const int kFirst = 1000;                                        // the first record the host builds
+    const int kOld = 11;                                            // unacknowledged records already in the queue
+
+    for (int machines = 2; machines <= 4; ++machines) {
+        // ---- the host gets every guest's input, builds records, sends them
+        H1World(0, machines);
+        tick();
+        if (!g_h1n.net.active || g_h1n.net.role != 0 || g_h1n.net.guests != (uint8_t)((1 << machines) - 2) ||
+            g_h1n.peerCount != machines - 1) {
+            printf("  FAIL %d players, host start: active %d, role %d, guests %x, peers %d\n", machines, g_h1n.net.active,
+                   g_h1n.net.role, (unsigned)g_h1n.net.guests, g_h1n.peerCount);
+            ++fails;
+        }
+        // kOld records without an acknowledgement; the guests acknowledge different numbers and the
+        // smallest one counts, so the queue keeps what the slowest guest may still ask for
+        for (int i = 0; i < kOld; ++i) {
+            memset(g_wQueue + (size_t)i * hq_h1::kRecord, 0, hq_h1::kRecord);
+            *(int32_t*)(g_wQueue + (size_t)i * hq_h1::kRecord + 0x64) = kFirst - kOld + i;
+        }
+        *queued = kOld;
+        *(int32_t*)H1nAt(H1_DET_FRAME) = kFirst;
+        *(int32_t*)H1nAt(H1_DET_SEQ) = kFirst;
+        *(int32_t*)H1nAt(H1N_OUT_BASE) = kFirst - 10;
+        // guest 2 pauses, guest 3 has not started; the acknowledgements differ (the smallest counts).
+        // The inputs arrive from the last guest to the first, so the pruning of guests 2 and 3 is seen
+        for (int p = machines - 1; p >= 1; --p) {
+            H1CraftRaw(g_wRaw[p], p, p == 2, p != 3, kFirst - 4 * p);
+            holder[0] = &g_wRaw[p];
+            holder[1] = img + H1N_TYPE_RAW;
+            // the engine passes an int: whatever is in the upper half must not matter
+            dispatch(sink, p | (p == 1 ? 0x5A5A000000000000ll : 0), 1, 0, holder);
+            if (!g_h1n.net.have[p] || g_h1n.net.stRaw[p] != 1 || memcmp(g_h1n.net.raw[p], &g_wRaw[p], hq_h1::kRawSize) != 0) {
+                printf("  FAIL %d players: the RAW input of guest %d is not kept\n", machines, p);
+                ++fails;
+            }
+        }
+        // the queue keeps what the slowest guest may still ask for: two players - the stock branch
+        // prunes with guest 1's 996 (989..996 go); three - the mod prunes with guest 2's 992 (four
+        // go); four - guest 3 has 988 and nothing goes
+        const uint8_t wantPause = machines > 2 ? 1 : 0, wantStarted = machines > 3 ? 0 : 1;
+        const int wantQueued = kFirst - (machines == 2 ? 997 : machines == 3 ? 993 : 989);
+        const uint32_t wantPruned = machines == 3 ? 4 : 0;
+        if (g_m.dispatched != 1 || sink[0x68] != wantPause || sink[0x69] != wantStarted || *queued != wantQueued ||
+            g_h1n.net.stPruned != wantPruned) {
+            printf("  FAIL %d players, combined state: stock branch ran %d times, pause %u, started %u, %d records left,"
+                   " %u pruned (want 1, %u, %u, %d, %u)\n", machines, g_m.dispatched, sink[0x68], sink[0x69], *queued,
+                   g_h1n.net.stPruned, (unsigned)wantPause, (unsigned)wantStarted, wantQueued, wantPruned);
+            ++fails;
+        }
+        const int first = kFirst - wantQueued;                        // the oldest record still queued
+        const hq_h1::Raw* seen = (const hq_h1::Raw*)g_m.seenRaw;     // what the stock branch of guest 1 got
+        if (seen->ack != kFirst - 4 * (machines - 1) || seen->mask != 0 || seen->seq != 102 ||
+            memcmp(seen->action, g_wRaw[1].action, hq_h1::kAction) != 0 || seen->pause != 0 || seen->started != 1) {
+            printf("  FAIL %d players: the stock branch got ack %d, mask %llx, seq %d, pause %u, started %u (want %d, 0,"
+                   " 102, 0, 1)\n", machines, seen->ack, (unsigned long long)seen->mask, seen->seq, (unsigned)seen->pause,
+                   (unsigned)seen->started, kFirst - 4 * (machines - 1));
+            ++fails;
+        }
+        if (g_h1n.net.stSender[1] != 1 || g_h1n.net.stSender[2] != (machines > 2 ? 1u : 0u) ||
+            g_h1n.net.stSender[3] != (machines > 3 ? 1u : 0u) || g_h1n.net.stSender[0] != 0) {
+            printf("  FAIL %d players: sender counters %u %u %u %u\n", machines, g_h1n.net.stSender[0],
+                   g_h1n.net.stSender[1], g_h1n.net.stSender[2], g_h1n.net.stSender[3]);
+            ++fails;
+        }
+        // three simulation steps: the blob holds the host's action in slot 0; the stock merge would
+        // have put guest 1's action into slot 1 and set mask bits 0 and 1
+        uint8_t blob[0xC + 4 * hq_h1::kAction];
+        memset(blob, 0, sizeof(blob));
+        for (int i = 0; i < hq_h1::kAction; ++i) blob[0xC + i] = (uint8_t)(0xA0 + i);
+        for (int step = 0; step < 3; ++step) {
+            tick();
+            *(uint32_t*)(blob + 8) = 3;
+            build(blob + 0xC);
+        }
+        if (g_m.built != 3 || *queued != kOld + 3 - (kOld - wantQueued) || *(int32_t*)H1nAt(H1_DET_FRAME) != kFirst + 3) {
+            printf("  FAIL %d players: built %d, queued %d, next number %d (want 3, %d, %d)\n", machines, g_m.built, *queued,
+                   *(int32_t*)H1nAt(H1_DET_FRAME), wantQueued + 3, kFirst + 3);
+            ++fails;
+        }
+        const uint8_t wantMask = (uint8_t)((1 << machines) - 1);
+        uint8_t wantSlot[hq_h1::kAction];
+        memset(wantSlot, 0, sizeof(wantSlot));
+        hq_h1::SlotFrom(wantSlot, g_wRaw[1].action);
+        if (*(uint8_t*)(blob + 8) != wantMask || memcmp(blob + 0xC + hq_h1::kAction, wantSlot, hq_h1::kAction) != 0 ||
+            (machines > 2 && memcmp(blob + 0xC + 2 * hq_h1::kAction, g_wRaw[2].action, 0x18) != 0)) {
+            printf("  FAIL %d players: the blob after the build: mask %x (want %x), slot 1 %s\n", machines,
+                   (unsigned)*(uint8_t*)(blob + 8), (unsigned)wantMask,
+                   memcmp(blob + 0xC + hq_h1::kAction, wantSlot, hq_h1::kAction) == 0 ? "ok" : "wrong");
+            ++fails;
+        }
+        // one pass more without a new record: up to three of the oldest records again
+        tick();
+        resend();
+        const int guests = machines - 1;
+        if (g_m.sentCount != 12 * guests || g_m.flushes != 4 * guests || *(int32_t*)H1nAt(H1N_FLUSHED) != -1 ||
+            *(int32_t*)H1nAt(H1N_FLOW_OK) != 1 || *(uint8_t*)H1nAt(H1N_FLOW_FLAG) != 1 || g_m.gates != 4 * guests ||
+            g_m.lastGate != guests) {
+            printf("  FAIL %d players, resender: sent %d, flushes %d, gates %d (last %d), flushed flag %d, flow ok %d,"
+                   " guard %u\n", machines, g_m.sentCount, g_m.flushes, g_m.gates, g_m.lastGate,
+                   *(int32_t*)H1nAt(H1N_FLUSHED), *(int32_t*)H1nAt(H1N_FLOW_OK), (unsigned)*(uint8_t*)H1nAt(H1N_FLOW_FLAG));
+            ++fails;
+        }
+        const int hostSent = g_m.sentCount;
+        g_h1LogCount = 0;
+        H1NetLog();
+        if (g_h1LogCount != 1 || !strstr(g_h1Log[0], "net4: host") || !strstr(g_h1Log[0], "records sent 12/")) {
+            printf("  FAIL %d players: log line \"%s\"\n", machines, g_h1LogCount ? g_h1Log[0] : "");
+            ++fails;
+        }
+        // ---- every guest reads what it was sent, pops the records, merges them into its blob
+        for (int p = 1; p < machines; ++p) {
+            H1World(p, machines);
+            tick();
+            const uint8_t wantGuests = (uint8_t)(((1 << machines) - 2) & ~(1 << p));
+            if (!g_h1n.net.active || g_h1n.net.role != p || g_h1n.net.guests != wantGuests) {
+                printf("  FAIL %d players, guest %d start: active %d, role %d, guests %x\n", machines, p, g_h1n.net.active,
+                       g_h1n.net.role, (unsigned)g_h1n.net.guests);
+                ++fails;
+            }
+            uint8_t rec[hq_h1::kRecord];
+            bool seenNumber[16] = {false};
+            for (int index = 0; index < hostSent; ++index) {
+                if (g_h1Sent[index].mask != (1u << p)) continue;
+                if (g_h1Sent[index].id != 102) {
+                    printf("  FAIL %d players: send %d went with id %d (want 102)\n", machines, index, g_h1Sent[index].id);
+                    ++fails;
+                }
+                H1ReadSent(decode, index, rec);
+                const int number = *(int32_t*)(rec + 0x64);
+                if (number < first || number > kFirst + 2 || g_m.badToken) {
+                    printf("  FAIL %d players, guest %d: send %d carries record %d (want %d..%d), bad tokens %d\n", machines, p,
+                           index, number, first, kFirst + 2, g_m.badToken);
+                    ++fails;
+                    continue;
+                }
+                if (number >= kFirst - 3) seenNumber[number - (kFirst - 3)] = true;
+                // the stock fields: the host's action and the guest's own, as the host recorded them
+                // (the records the test queued by hand carry nothing)
+                uint8_t want[hq_h1::kAction] = {0}, slot1[hq_h1::kAction] = {0}, want1[hq_h1::kAction] = {0};
+                if (number >= kFirst) {
+                    hq_h1::Compact(want, blob + 0xC, 0);
+                    hq_h1::SlotFrom(slot1, g_wRaw[1].action);       // the stock record carries guest 1's action
+                    hq_h1::Compact(want1, slot1, 1);
+                }
+                if (memcmp(rec, want, hq_h1::kAction) != 0 || memcmp(rec + hq_h1::kAction, want1, hq_h1::kAction) != 0) {
+                    printf("  FAIL %d players, guest %d: the stock actions of record %d differ\n", machines, p, number);
+                    ++fails;
+                }
+                // the simulation: the record is taken, the stock merge fills slots 0 and 1, then the mod's part
+                memcpy(g_m.inQueue, rec, hq_h1::kRecord);
+                g_m.inCount = 1;
+                uint8_t mine[0xC + 4 * hq_h1::kAction];
+                memset(mine, 0, sizeof(mine));
+                pop(mine);
+                *(uint32_t*)(mine + 8) = 3;
+                memcpy(mine + 0xC, rec, hq_h1::kAction);
+                memcpy(mine + 0xC + hq_h1::kAction, rec + hq_h1::kAction, hq_h1::kAction);
+                H1nPostMerge(mine, (uint32_t*)(mine + 8));
+                for (int q = 2; q < 4; ++q) {
+                    const bool present = q < machines && number >= kFirst;
+                    memset(want, 0, sizeof(want));
+                    if (present) {
+                        hq_h1::SlotFrom(want, g_wRaw[q].action);      // the host's slot q ...
+                        uint8_t wire[hq_h1::kAction];
+                        hq_h1::Compact(wire, want, q);                // ... as the record carries it
+                        memset(want, 0, sizeof(want));
+                        hq_h1::SlotFrom(want, wire);
+                    }
+                    if (memcmp(mine + 0xC + q * hq_h1::kAction, want, hq_h1::kAction) != 0) {
+                        printf("  FAIL %d players, guest %d: slot %d of record %d after the merge (%s)\n", machines, p, q,
+                               number, present ? "the action is wrong" : "an absent player was written");
+                        ++fails;
+                    }
+                }
+                const uint32_t wantMerged = 3 | (number >= kFirst ? ((uint32_t)wantMask & 0xCu) : 0u);
+                if (*(uint32_t*)(mine + 8) != wantMerged) {
+                    printf("  FAIL %d players, guest %d: mask after the merge of %d is %x (want %x)\n", machines, p, number,
+                           *(uint32_t*)(mine + 8), (unsigned)wantMerged);
+                    ++fails;
+                }
+            }
+            // guest 1 has acknowledged 996: in four passes it must have got every record from 997 on
+            if (p == 1) {
+                for (int n = kFirst - 3; n <= kFirst + 2; ++n) {
+                    if (seenNumber[n - (kFirst - 3)]) continue;
+                    printf("  FAIL %d players: guest 1 was not sent record %d in four passes\n", machines, n);
+                    ++fails;
+                }
+            }
+            if (g_h1n.net.stDec != 12 || g_h1n.net.stMerged != 12 || g_m.pops != 12 || g_m.badToken) {
+                printf("  FAIL %d players, guest %d: decoded %u, merged %u, popped %d, bad tokens %d (want 12, 12, 12, 0)\n",
+                       machines, p, g_h1n.net.stDec, g_h1n.net.stMerged, g_m.pops, g_m.badToken);
+                ++fails;
+            }
+        }
+        // ---- skins: the host keeps every guest's and writes each into that player's record
+        H1World(0, machines);
+        tick();
+        for (int p = 1; p < machines; ++p) {
+            uint8_t skins[hq_h1::kSkins];
+            for (int i = 0; i < hq_h1::kSkins; ++i) skins[i] = (uint8_t)(0x30 * p + i);
+            holder[0] = skins;
+            holder[1] = img + H1N_TYPE_SKINS;
+            dispatch(sink, 0x7FFF000000000000ll | (unsigned)p, 3, 0, holder);
+            if (!(g_h1n.net.skinsHave & (1u << p)) || memcmp(g_h1n.net.skins[p], skins, hq_h1::kSkins) != 0) {
+                printf("  FAIL %d players: the skins of guest %d are not kept\n", machines, p);
+                ++fails;
+            }
+        }
+        *(uint8_t*)H1nAt(H1_SKINS_HAVE) = 1;
+        tick();
+        for (int q = 0; q < 4; ++q) {
+            const bool want = q >= 1 && q < machines;
+            bool has = false;
+            for (int i = 0; i < hq_h1::kSkins; ++i) has |= players[q * H1_PLAYER_SIZE + 0xAE + i] != 0;
+            if (has != want) {
+                printf("  FAIL %d players: player %d's record has skins: %d (want %d)\n", machines, q, has, want);
+                ++fails;
+            }
+        }
+        if (g_m.tickFlag != 0) {
+            printf("  FAIL %d players: the stock tick would apply skins again (flag %d)\n", machines, g_m.tickFlag);
+            ++fails;
+        }
+        // a guest: the host's skins (whatever the sender argument says) go into player 0's record
+        H1World(machines - 1, machines);
+        tick();
+        uint8_t skins[hq_h1::kSkins];
+        for (int i = 0; i < hq_h1::kSkins; ++i) skins[i] = (uint8_t)(0x90 + i);
+        holder[0] = skins;
+        holder[1] = img + H1N_TYPE_SKINS;
+        dispatch(sink, 0x1234000000000000ll, 3, 0, holder);
+        *(uint8_t*)H1nAt(H1_SKINS_HAVE) = 1;
+        tick();
+        if (memcmp(players + 0xAE, skins, hq_h1::kSkins) != 0 ||
+            memcmp(players + H1_PLAYER_SIZE * (machines - 1) + 0xAE, skins, hq_h1::kSkins) == 0) {
+            printf("  FAIL %d players: on a guest the host's skins must land in player 0's record only\n", machines);
+            ++fails;
+        }
+        // an input from a machine that is not in the game: with one guest it can only be that guest,
+        // with more the sender has to say it - here it says "7", which is nobody's
+        H1World(0, machines);
+        tick();
+        H1CraftRaw(g_wRaw[0], 7, 0, 1, 5);
+        holder[0] = &g_wRaw[0];
+        holder[1] = img + H1N_TYPE_RAW;
+        dispatch(sink, 7, 1, 0, holder);
+        const int haveAny = g_h1n.net.have[1] + g_h1n.net.have[2] + g_h1n.net.have[3];
+        if (haveAny != (machines == 2 ? 1 : 0)) {
+            printf("  FAIL %d players: an input from machine 7: kept for %d guests (want %d)\n", machines, haveAny,
+                   machines == 2 ? 1 : 0);
+            ++fails;
+        }
+    }
+
+    // ---- the peers the glue's sends go to
+    struct { int role; uint8_t guests; uint32_t stock; bool raw, skins; uint32_t want; } masks[] = {
+        {0, 0x2, 2, true, false, 2},            // host RAW: as stock
+        {0, 0xE, 2, false, true, 0xE},          // host skins: every guest
+        {0, 0x2, 2, false, false, 2},           // anything else: as stock
+        {1, 0x0, 1, true, false, 1},            // guest RAW: the host
+        {3, 0x4, 0x40000000u, true, false, 1},  // (stock: 1 << (1 - 3) = bit 31)
+        {2, 0x4, 0x80000000u, false, true, 1},  // guest skins: the host (stock: 1 << 30)
+        {2, 0x4, 0x80000000u, false, false, 0x80000000u},
+    };
+    for (const auto& t : masks) {
+        const uint32_t got = H1nSendMask(t.role, t.guests, t.stock, t.raw, t.skins);
+        if (got != t.want) {
+            printf("FAIL send mask: role %d guests %x stock %x raw %d skins %d -> %x (want %x)\n", t.role, (unsigned)t.guests,
+                   (unsigned)t.stock, t.raw, t.skins, (unsigned)got, (unsigned)t.want);
+            ++fails;
+        }
+    }
+
+    VirtualFree(img, 0, MEM_RELEASE);
+    printf("halo1 transport self-test: %s (%d failures)\n", fails ? "FAILED" : "passed", fails);
+    return fails;
+}
+
+
 typedef BOOL(__stdcall* FnRegister)(HWND, DWORD);
 typedef BOOL(__stdcall* FnQueryToken)(ULONG, PHANDLE);
 typedef void(__stdcall* FnFree)(PVOID);
@@ -1157,6 +1859,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc > 2) hookFails += CheckOffsets(argv[2]);
     if (argc > 3) hookFails += CheckMcc(argv[3]);
     if (argc > 4) hookFails += CheckH1(argv[4]);
+    if (argc > 4) hookFails += TestH1Glue(argv[4]);
 
     HMODULE mod = LoadLibraryW(argv[1]);
     if (!mod) {

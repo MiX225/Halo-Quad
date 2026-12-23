@@ -9,6 +9,7 @@
 // The engine itself has room for four players: the simulation gets four action slots and a mask.
 #pragma once
 #include <stdint.h>
+#include <string.h>
 
 // ---- data read by the log
 #define H1_PLAYER_COUNT    0x01B7B910   // u16: players the engine simulates (stock online coop: 2)
@@ -111,9 +112,10 @@
 #define H1N_TYPE_SKINS     0x01BA3A68
 #define H1N_PAYLOAD_GET    0x0577B0   // `mov rax,[rdx]; ret`: what all three vtables keep in slot 7
 #define H1N_OUT_QUEUE      0x01BA39E8   // host: {+0 data, +8 count, +0xC capacity} of 0x6C records
-#define H1N_OUT_BASE       0x01BA3A34   // i32: number of the queue's first record when it was reset
+#define H1N_OUT_BASE       0x01BA3A34   // i32: +0x34 of the remote's last RAW input = the records it consumed,
+                                        //   less one (sink+0x64): FLOW_OK = own built - this < 0x40
 #define H1N_FLOW_FLAG      0x02E3B45C   // u8: the resender ran since the tick cleared it
-#define H1N_FLOW_OK        0x02E3B468   // i32: fewer than 0x40 records wait for an acknowledgement
+#define H1N_FLOW_OK        0x02E3B468   // i32: the one client is less than 0x40 records behind (see OUT_BASE)
 #define H1N_FLUSHED        0x01B7AC4C   // i32: the resender stores -1 after every flush
 #define H1N_EVENT_TABLE    0x02ED9988   // -> table; event id of index e at +8 + e*0x10
 #define H1N_SEND_RET_RAW   0x0562BF   // where FUN_180056420 returns to after FUN_1801cfe60
@@ -123,10 +125,15 @@
 // ---- code and data signatures: the first eight bytes at the address. Any mismatch means another
 // build: the Halo 1 code of the mod must then stay off. Code rows are the functions the N-player
 // glue will hook (names in braces = what they do in the stock game).
+// A row that holds an ADDRESS inside the image (va = 1) does not read the same in the running game:
+// the loader moves such values with the image, and halo1.dll never loads at 180000000 (ASLR - the
+// log shows bases like 00007FFF3F2D0000). The check against the running game therefore has to move
+// them too (H1SigDiff); against the file on disk they stay as they are (the self-test).
 struct H1Sig {
     const char* what;
     uint32_t rva;
     uint8_t bytes[8];
+    uint8_t va;                 // 1 = the bytes are an address inside the image
 };
 static const H1Sig kH1Sigs[] = {
     {"player count = 2",   0x067FD2, {0xb8, 0x02, 0x00, 0x00, 0x00, 0x88, 0x15, 0x44}},   // mov eax,2
@@ -144,7 +151,7 @@ static const H1Sig kH1Sigs[] = {
     {"action encode",      0x054510, {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x7c}},   // FUN_180054510
     {"engine event send",  0x01CFE60, {0x48, 0x8b, 0xc4, 0x55, 0x57, 0x41, 0x55, 0x41}},   // FUN_1801cfe60
     {"payload pointer",    0x0577B0, {0x48, 0x8b, 0x02, 0xc3, 0xcc, 0xcc, 0xcc, 0xcc}},   // FUN_1800577b0
-    {"record factory",     0x1BA39B8, {0x00, 0xe9, 0x7e, 0x81, 0x01, 0x00, 0x00, 0x00}},   // -> vtable 0x1817EE900
+    {"record factory",     0x1BA39B8, {0x00, 0xe9, 0x7e, 0x81, 0x01, 0x00, 0x00, 0x00}, 1},   // -> vtable 0x1817EE900
     {"event name RAW",     0x17EE718, {0x4d, 0x53, 0x47, 0x5f, 0x52, 0x41, 0x57, 0x5f}},   // "MSG_RAW_"
     {"event name DET",     0x17EE728, {0x4d, 0x53, 0x47, 0x5f, 0x44, 0x45, 0x54, 0x5f}},   // "MSG_DET_"
     {"journal mode = 1",   0x1B7B630, {0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00}},
@@ -156,10 +163,50 @@ static const H1Sig kH1Sigs[] = {
     {"queue erase",        0x058CA0, {0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83}},   // FUN_180058ca0
     {"send gate",          0x01D15B0, {0x48, 0x89, 0x5c, 0x24, 0x18, 0x48, 0x89, 0x6c}},   // FUN_1801d15b0
     {"flush",              0x01D1B90, {0x48, 0x8b, 0xc4, 0x56, 0x57, 0x41, 0x54, 0x41}},   // FUN_1801d1b90
-    {"merge call",         0x0C86018, {0x48, 0x8d, 0x4e, 0x0c, 0xe8, 0x03, 0xb3, 0xe2}},   // lea rcx,[rsx+0Ch]; call FUN_180ab1324
-    {"raw type vtable",    0x1BA3A58, {0x18, 0xe8, 0x7e, 0x81, 0x01, 0x00, 0x00, 0x00}},   // -> vtable 0x1817EE818
-    {"skins type vtable",  0x1BA3A68, {0x08, 0xea, 0x7e, 0x81, 0x01, 0x00, 0x00, 0x00}},   // -> vtable 0x1817EEA08
+    {"raw type vtable",    0x1BA3A58, {0x18, 0xe8, 0x7e, 0x81, 0x01, 0x00, 0x00, 0x00}, 1},   // -> vtable 0x1817EE818
+    {"skins type vtable",  0x1BA3A68, {0x08, 0xea, 0x7e, 0x81, 0x01, 0x00, 0x00, 0x00}, 1},   // -> vtable 0x1817EEA08
     {"raw send call",      0x0562BA, {0xe8, 0xa1, 0x9b, 0x17, 0x00, 0xff, 0xc5, 0x41}},   // call FUN_1801cfe60 in FUN_180056420
     {"skins send call",    0x056718, {0xe8, 0x43, 0x97, 0x17, 0x00, 0x48, 0x8b, 0x05}},   // call FUN_1801cfe60 in FUN_180056770
 };
 #define H1_SIG_COUNT (sizeof(kH1Sigs) / sizeof(kH1Sigs[0]))
+
+// The eight bytes a row has to show in the image loaded at `base`
+static inline void H1SigExpected(const H1Sig& s, uint64_t base, uint8_t out[8]) {
+    memcpy(out, s.bytes, 8);
+    if (s.va) *(uint64_t*)out += base - 0x180000000ull;
+}
+
+// The first row that differs in the image loaded at `base` (NULL = every row matches)
+static inline const H1Sig* H1SigDiff(const uint8_t* base) {
+    for (size_t i = 0; i < H1_SIG_COUNT; ++i) {
+        uint8_t want[8];
+        H1SigExpected(kH1Sigs[i], (uint64_t)(uintptr_t)base, want);
+        if (memcmp(base + kH1Sigs[i].rva, want, 8) != 0) return &kH1Sigs[i];
+    }
+    return NULL;
+}
+
+// ---- the nine places the transport hooks. n = bytes replaced = what the trampoline copies again:
+// WHOLE INSTRUCTIONS ending where one ends, no RIP-relative operand (HqHookInstall checks it, the
+// self-test too). bytes = the eight the file has there (the hook compares the first n).
+// repl = replaced without calling the original: the merge call site, which the stub repeats itself.
+struct H1nHook {
+    uint32_t rva;
+    uint8_t n;
+    uint8_t bytes[8];
+    bool repl;
+    const char* what;
+};
+enum { H1NH_DISPATCH, H1NH_BUILD, H1NH_ENCODE, H1NH_DECODE, H1NH_POP, H1NH_TICK, H1NH_SEND, H1NH_RESEND, H1NH_MERGE };
+static const H1nHook kH1nHooks[] = {
+    {H1N_DISPATCH, 11, {0x4c, 0x8b, 0xdc, 0x55, 0x48, 0x81, 0xec, 0xa0}, false, "h1 dispatcher"},
+    {H1N_BUILD,     9, {0x40, 0x53, 0x48, 0x81, 0xec, 0x90, 0x00, 0x00}, false, "h1 record build"},
+    {H1N_ENCODE,    5, {0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83}, false, "h1 record encode"},
+    {H1N_DECODE,    5, {0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83}, false, "h1 record decode"},
+    {H1N_POP,       9, {0x40, 0x53, 0x48, 0x81, 0xec, 0xa0, 0x00, 0x00}, false, "h1 record pop"},
+    {H1N_TICK,      6, {0x48, 0x8b, 0xc4, 0x57, 0x41, 0x54, 0x41, 0x55}, false, "h1 coop tick"},
+    {H1N_SEND,      5, {0x48, 0x8b, 0xc4, 0x55, 0x57, 0x41, 0x55, 0x41}, false, "h1 engine send"},
+    {H1N_RESEND,    6, {0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55}, false, "h1 resender"},
+    {H1N_MERGE_CALL, 8, {0x48, 0x8d, 0x4e, 0x0c, 0xe8, 0x03, 0xb3, 0xe2}, true,  "h1 merge call"},
+};
+#define H1N_HOOK_COUNT (sizeof(kH1nHooks) / sizeof(kH1nHooks[0]))

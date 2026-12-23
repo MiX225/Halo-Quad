@@ -1,7 +1,8 @@
 // hq_h1_glue.h - the hooks that let Halo 1's coop glue carry four players (EXPERIMENTAL, branch
 // h1-experimental). Included by haloquad.cpp after the log, the options, the engine table and
 // hq_hook.h. Off by default (h1_net4=1 switches it on) and installed only when every signature in
-// kH1Sigs matches. With two players it already replaces the stock transport with the N-player one
+// kH1Sigs matches the LOADED image (H1SigDiff: three rows hold addresses the loader moves). With
+// two players it already replaces the stock transport with the N-player one
 // (the record then says that players 2 and 3 are absent), so two players can check it; nothing in
 // the simulation is touched. The logic on the stock formats is in hq_h1_net.h.
 //
@@ -27,6 +28,7 @@
 struct H1Net {
     uint8_t* base;
     int installed;              // every hook is in place
+    int reported;               // "hooks installed" was logged for this load of halo1.dll
     uint64_t failed;            // the session in which a hook raised an exception: stay stock in it
     uint64_t session;           // the session the transport works for
     int32_t synthSeq;           // host: rising sequence numbers for the RAW inputs the stock code sees
@@ -200,17 +202,27 @@ static void H1nPrune(void* sink, int32_t ack) {
     }
 }
 
+// The guest a message came from. The dispatcher's second argument should be the sender's machine
+// (the engine passes +0x20 of the delivery record there; "sender machines" in the log shows what
+// really arrives) - with one guest it can only be that guest whatever the value says, and on a
+// guest every skins message is the host's. -1 when it cannot be told.
+static inline int32_t H1nGuestOf(int32_t machine) {
+    int32_t peer = H1nPeerOf(machine);
+    if (peer >= 0 && peer < hq_h1::kPlayers) return peer;
+    if (g_h1n.peerCount == 1) return g_h1n.peers[0];
+    return g_h1n.net.role != 0 ? 0 : -1;
+}
+
 // ---- dispatcher (both roles)
 static int64_t H1nDispatchBody(void* sink, int64_t sender, int32_t ev, int64_t p4, void* holder) {
     hq_h1::Net& n = g_h1n.net;
+    const int32_t machine = (int32_t)sender;        // an int in the engine: the upper half is not its
     if (ev == H1nI32(H1_EV_RAW) || ev == H1nI32(H1_EV_SKINS)) {
-        // the second argument is the sender's machine (the engine passes +0x20 of the delivery
-        // record here; the log shows what it is)
-        ++n.stSender[sender < 0 ? 3 : (sender > 2 ? 3 : (int)sender)];
+        ++n.stSender[machine < 0 || machine > 2 ? 3 : machine];
     }
     if (ev == H1nI32(H1_EV_SKINS)) {
         void* p = H1nPayload(holder);
-        const int32_t peer = H1nPeerOf(sender);
+        const int32_t peer = H1nGuestOf(machine);
         if (p && peer >= 0 && peer < hq_h1::kPlayers && peer != n.role) {
             memcpy(n.skins[peer], p, hq_h1::kSkins);
             n.skinsHave |= (uint8_t)(1u << peer);
@@ -221,7 +233,7 @@ static int64_t H1nDispatchBody(void* sink, int64_t sender, int32_t ev, int64_t p
     }
     if (ev != H1nI32(H1_EV_RAW) || n.role != 0) return g_h1n.dispatch(sink, sender, ev, p4, holder);
     hq_h1::Raw* p = (hq_h1::Raw*)H1nPayload(holder);
-    const int32_t peer = H1nPeerOf(sender);
+    const int32_t peer = H1nGuestOf(machine);
     if (!p || peer < 1 || peer >= hq_h1::kPlayers) return g_h1n.dispatch(sink, sender, ev, p4, holder);
     memcpy(n.raw[peer], p, hq_h1::kRawSize);
     n.have[peer] = 1;
@@ -263,7 +275,7 @@ static int64_t H1nDispatch(void* sink, int64_t sender, int32_t ev, int64_t p4, v
 // ---- host: record build. slots = blob+0xC: four 0x30-byte actions, the mask at slots-4.
 static void H1nBuild(uint8_t* slots) {
     hq_h1::Net& n = g_h1n.net;
-    if (!n.active) {
+    if (!n.active || n.role != 0) {            // only the host builds records
         g_h1n.build(slots);
         return;
     }
@@ -276,17 +288,17 @@ static void H1nBuild(uint8_t* slots) {
             bits |= 1u << p;
         }
         *mask = bits;
-        const int32_t before = H1nI32(H1_DET_FRAME);
-        g_h1n.build(slots);
-        const int32_t number = H1nI32(H1_DET_FRAME) - 1;
-        if (number < before) return;          // nothing was built (no guest joined)
+        // The stock builder numbers the record with the next number and hands it to the resender
+        // at once, and the resender encodes it: the side table entry has to be there BEFORE it runs
+        const int32_t number = H1nI32(H1_DET_FRAME);
         hq_h1::Ext* e = hq_h1::ExtAt(n.ext, number);
         e->number = number;
-        e->valid = 0;
         e->mask = (uint8_t)(bits & 0xC);
         hq_h1::Compact(e->a2, slots + 2 * hq_h1::kAction, 2);
         hq_h1::Compact(e->a3, slots + 3 * hq_h1::kAction, 3);
         e->valid = 1;
+        g_h1n.build(slots);
+        if (H1nI32(H1_DET_FRAME) == number) e->valid = 0;   // nothing was built (no guest joined)
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         H1nFail("record build", GetExceptionCode());
     }
@@ -408,6 +420,8 @@ static uint8_t H1nResendBody() {
     if (!records || count <= 0) return 0;
     const int32_t first = *(const int32_t*)(records + 0x64);
     const int32_t last = *(const int32_t*)(records + (size_t)(count - 1) * hq_h1::kRecord + 0x64);
+    void* storage = H1nCreate(H1N_TYPE_REC);       // one storage for the whole pass, as the stock one
+    if (!storage) return 0;
     int sent = 0;
     for (int i = 0; i < g_h1n.peerCount; ++i) {
         const int32_t p = g_h1n.peers[i];
@@ -420,17 +434,15 @@ static uint8_t H1nResendBody() {
         for (int j = 0; j < k; ++j) {
             const int32_t index = plan[j] - first;
             if (index < 0 || index >= count) continue;
-            void* storage = H1nCreate(H1N_TYPE_REC);
-            if (!storage) break;
             memcpy(storage, records + (size_t)index * hq_h1::kRecord, hq_h1::kRecord);
             H1nSendStorage(H1N_TYPE_REC, storage, 1u << p, H1nI32(H1_EV_DET));
-            H1nFree(H1N_TYPE_REC, storage);
             ++n.stSent[p];
             ++sent;
         }
-        g_h1n.flush((void*)M);                // one packet per guest and pass
+        g_h1n.flush((void*)M);                    // one packet per guest and pass
         *(int32_t*)H1nAt(H1N_FLUSHED) = -1;
     }
+    H1nFree(H1N_TYPE_REC, storage);
     return sent ? 1 : 0;
 }
 
@@ -444,16 +456,20 @@ static uint8_t H1nResend() {
     }
 }
 
-// ---- both: the glue's three sends address "the" other player
+// ---- both: the glue's sends address "the" other player (stock: 1 << (1 - own peer), which is
+// only right for peers 0 and 1)
+static inline uint32_t H1nSendMask(int role, uint8_t guests, uint32_t stock, bool raw, bool skins) {
+    if (raw) return role != 0 ? 1u : stock;             // a guest's RAW inputs go to the host
+    if (skins) return role == 0 ? (guests ? guests : stock) : 1u;   // the host's skins: to every guest;
+    return stock;                                               //   a guest's: to the host
+}
+
 static void H1nSend(void* channel, uint32_t peerMask, int32_t ev, void* event) {
     const hq_h1::Net& n = g_h1n.net;
     if (n.active) {
         const uint8_t* const ret = (const uint8_t*)_ReturnAddress();
-        if (ret == H1nAt(H1N_SEND_RET_RAW)) {
-            if (n.role != 0) peerMask = 1;                        // RAW inputs: to the host
-        } else if (ret == H1nAt(H1N_SEND_RET_SKINS) && n.guests) {
-            peerMask = n.guests;                                  // skins: to everyone else
-        }
+        peerMask = H1nSendMask(n.role, n.guests, peerMask, ret == H1nAt(H1N_SEND_RET_RAW),
+                               ret == H1nAt(H1N_SEND_RET_SKINS));
     }
     g_h1n.send(channel, peerMask, ev, event);
 }
@@ -479,37 +495,20 @@ static uint8_t* H1nMergeStub() {
     return (size_t)(p - c) <= 48 ? c : NULL;
 }
 
-// One hook: the bytes the file must have at the place come with it (whole instructions, no
-// RIP-relative operands, at least five).
-struct H1nHook {
-    uint32_t rva;
-    uint8_t n;
-    uint8_t bytes[11];
-    const char* what;
-};
-static const H1nHook kH1nHooks[] = {
-    {H1N_DISPATCH, 11, {0x4c, 0x8b, 0xdc, 0x55, 0x48, 0x81, 0xec, 0xa0, 0x00, 0x00, 0x00}, "h1 dispatcher"},
-    {H1N_BUILD, 9, {0x40, 0x53, 0x48, 0x81, 0xec, 0x90, 0x00, 0x00, 0x00}, "h1 record build"},
-    {H1N_ENCODE, 5, {0x48, 0x89, 0x5c, 0x24, 0x08}, "h1 record encode"},
-    {H1N_DECODE, 5, {0x48, 0x89, 0x5c, 0x24, 0x08}, "h1 record decode"},
-    {H1N_POP, 9, {0x40, 0x53, 0x48, 0x81, 0xec, 0xa0, 0x00, 0x00, 0x00}, "h1 record pop"},
-    {H1N_TICK, 6, {0x48, 0x8b, 0xc4, 0x57, 0x41, 0x54}, "h1 coop tick"},
-    {H1N_SEND, 5, {0x48, 0x8b, 0xc4, 0x55, 0x57}, "h1 engine send"},
-    {H1N_RESEND, 6, {0x40, 0x55, 0x56, 0x57, 0x41, 0x54}, "h1 resender"},
-};
-
 // Called once halo1.dll is loaded. All or nothing: a hook that cannot be installed leaves the
 // transport off (the hooks already in place only pass through).
 static void H1InstallNet(uint8_t* base) {
     memset(&g_h1n, 0, sizeof(g_h1n));
     g_h1n.base = base;
     if (!g_optH1Net) return;
-    for (size_t i = 0; i < H1_SIG_COUNT; ++i) {
-        const H1Sig& s = kH1Sigs[i];
-        if (memcmp(base + s.rva, s.bytes, sizeof(s.bytes)) != 0) {
-            Log("halo1 net4: NOT installed - \"%s\" differs at halo1+%x (another build?)", s.what, (unsigned)s.rva);
-            return;
-        }
+    // the build of the game: every signature row as it reads in the LOADED image. Three rows hold
+    // addresses, which the loader moves with the image - v0.14-h1.3 compared them with the bytes
+    // of the file, refused on every machine and the transport never ran
+    const H1Sig* diff = H1SigDiff(base);
+    if (diff) {
+        Log("halo1 net4: NOT installed - \"%s\" differs at halo1+%x (another build?)", diff->what,
+            (unsigned)diff->rva);
+        return;
     }
     for (int i = 0; i < 3; ++i) {
         // every glue event type must hand out its storage through the trivial getter
@@ -533,24 +532,22 @@ static void H1InstallNet(uint8_t* base) {
         Log("halo1 net4: NOT installed - no memory for the merge stub");
         return;
     }
-    bool ok = HqHookInstall(base + kH1nHooks[0].rva, kH1nHooks[0].n, kH1nHooks[0].bytes, (void*)H1nDispatch,
-                            (void**)&g_h1n.dispatch, kH1nHooks[0].what);
-    ok = HqHookInstall(base + kH1nHooks[1].rva, kH1nHooks[1].n, kH1nHooks[1].bytes, (void*)H1nBuild,
-                       (void**)&g_h1n.build, kH1nHooks[1].what) && ok;
-    ok = HqHookInstall(base + kH1nHooks[2].rva, kH1nHooks[2].n, kH1nHooks[2].bytes, (void*)H1nEncode,
-                       (void**)&g_h1n.encode, kH1nHooks[2].what) && ok;
-    ok = HqHookInstall(base + kH1nHooks[3].rva, kH1nHooks[3].n, kH1nHooks[3].bytes, (void*)H1nDecode,
-                       (void**)&g_h1n.decode, kH1nHooks[3].what) && ok;
-    ok = HqHookInstall(base + kH1nHooks[4].rva, kH1nHooks[4].n, kH1nHooks[4].bytes, (void*)H1nPop,
-                       (void**)&g_h1n.pop, kH1nHooks[4].what) && ok;
-    ok = HqHookInstall(base + kH1nHooks[5].rva, kH1nHooks[5].n, kH1nHooks[5].bytes, (void*)H1nTick,
-                       (void**)&g_h1n.tick, kH1nHooks[5].what) && ok;
-    ok = HqHookInstall(base + kH1nHooks[6].rva, kH1nHooks[6].n, kH1nHooks[6].bytes, (void*)H1nSend,
-                       (void**)&g_h1n.send, kH1nHooks[6].what) && ok;
-    ok = HqHookInstall(base + kH1nHooks[7].rva, kH1nHooks[7].n, kH1nHooks[7].bytes, (void*)H1nResend,
-                       (void**)&g_h1n.resend, kH1nHooks[7].what) && ok;
-    static const uint8_t merge[8] = {0x48, 0x8d, 0x4e, 0x0c, 0xe8, 0x03, 0xb3, 0xe2};
-    ok = HqHookInstall(base + H1N_MERGE_CALL, sizeof(merge), merge, stub, NULL, "h1 merge call") && ok;
+    void* hooks[H1N_HOOK_COUNT];
+    void** origs[H1N_HOOK_COUNT];
+    hooks[H1NH_DISPATCH] = (void*)H1nDispatch;   origs[H1NH_DISPATCH] = (void**)&g_h1n.dispatch;
+    hooks[H1NH_BUILD] = (void*)H1nBuild;         origs[H1NH_BUILD] = (void**)&g_h1n.build;
+    hooks[H1NH_ENCODE] = (void*)H1nEncode;       origs[H1NH_ENCODE] = (void**)&g_h1n.encode;
+    hooks[H1NH_DECODE] = (void*)H1nDecode;       origs[H1NH_DECODE] = (void**)&g_h1n.decode;
+    hooks[H1NH_POP] = (void*)H1nPop;             origs[H1NH_POP] = (void**)&g_h1n.pop;
+    hooks[H1NH_TICK] = (void*)H1nTick;           origs[H1NH_TICK] = (void**)&g_h1n.tick;
+    hooks[H1NH_SEND] = (void*)H1nSend;           origs[H1NH_SEND] = (void**)&g_h1n.send;
+    hooks[H1NH_RESEND] = (void*)H1nResend;       origs[H1NH_RESEND] = (void**)&g_h1n.resend;
+    hooks[H1NH_MERGE] = stub;                    origs[H1NH_MERGE] = NULL;     // the stub never calls it
+    bool ok = true;
+    for (size_t i = 0; i < H1N_HOOK_COUNT; ++i) {
+        const H1nHook& h = kH1nHooks[i];
+        ok = HqHookInstall(base + h.rva, h.n, h.bytes, hooks[i], h.repl ? NULL : origs[i], h.what) && ok;
+    }
     g_h1n.installed = ok;
     if (!ok) {
         g_h1n.net.active = 0;
@@ -563,9 +560,8 @@ static void H1NetLog() {
     const hq_h1::Net& n = g_h1n.net;
     if (!g_h1n.installed) return;
     if (!n.active) {
-        static int reported = 0;
-        if (reported) return;
-        reported = 1;
+        if (g_h1n.reported) return;
+        g_h1n.reported = 1;
         Log("halo1 net4: hooks installed, waiting for a coop session");
         return;
     }
