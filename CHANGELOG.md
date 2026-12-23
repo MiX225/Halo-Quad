@@ -32,6 +32,25 @@ default, and the Halo 2 behaviour is that of v0.14 beta.
   the installer on it (nine hooks on the real prologue bytes) and drives the hooks' bodies with a
   mock of the stock functions for two, three and four players; it fails with either of the two
   faults put back.
+- Build v0.14-h1.5: after the first two-player test in which the transport ran (v0.14-h1.4). The
+  game showed no fault, but the log did: the host's resender raised an access violation 2.3 s
+  into the session and the safety net kept the host on the stock transport for the rest of it,
+  and for three seconds after the first input from the guest arrived no packet of the host
+  reached the guest (H1's own "connection interrupted" warning came up; then the stock resender
+  delivered the backlog at once). Found by reading the hooks against the decompiled engine
+  again: the dispatcher copied a guest's input back after the stock code had read it, but as
+  0x5C bytes - the engine allocates 0x58 for it, so four bytes of the next heap block were
+  overwritten each time (twice in that session, right before both symptoms). Fixed. Not found:
+  why the packets stopped; the mechanics of the resender match the stock one for two players
+  (same gate, same flush, same packet per pass), so the build now writes what the engine's
+  channel to the other player looks like ten times a second (connection state, send window, the
+  time since the last packet left and arrived, how often the gate refused and why) and, when a
+  hook faults, where it happened and at which step. The log line is no longer written at every
+  poll (~500 a second in that test). Also: retransmissions go to the records sent longest ago
+  first, with the stamp in the stock field (+0x68), as the stock resender does; the gate gets the
+  guest's machine index and the packet mask its peer index (the same with two players).
+  The self-test checks the retransmission order, the stamps, the gate counters, the log line and
+  a fault raised inside the resender (caught, named, transport off for the session).
 - Build v0.14-h1.2: logging only, after the first two-player test. The membership of the engine
   session is now read through the pointer at session+0x30 (the first build read it inline and
   logged garbage), the members of MCC's session come from the engine session itself, and the

@@ -25,24 +25,28 @@ enum {
     kAction = 0x30,      // bytes of one action
     kRecord = 0x6C,      // bytes of one record: action 0 (+0), action 1 (+0x30), marker (+0x60:
                          //   0 = data, 0xC..0xF = control), number (+0x64), send time (+0x68, not sent)
-    kRawSize = 0x5C,     // bytes of one RAW input (see Raw); the stock code copies 0x58 of them
+    kRecordSent = 0x68,  // in a queued record: when it was last put into a packet (0 = never). The
+                         //   stock resender writes the engine's millisecond clock there; the mod
+                         //   writes its own counter - both only ever compare these values
+    kRawSize = 0x58,     // bytes of one RAW input (see Raw): the storage the engine allocates, and
+                         //   what its dispatcher copies (v0.14-h1.4 read 0x5C: four bytes past it)
     kSkins = 0xF,        // bytes of one player's appearance (MSG_SKINS_DATA)
     kExtSlots = 256,     // side table entries: actions 2 and 3 of a record, by record number
     kPerGuest = 3,       // records the host may send one guest in one pass (as the stock resender)
+    kPlanMax = 512,      // records one pass may look at (the flow limit keeps the queue near 64)
 };
 
 #pragma pack(push, 1)
 struct Raw {             // MSG_RAW_INPUT, what a guest sends to the host
     uint8_t action[kAction];
     int32_t seq;         // +0x30: RAW inputs sent so far
-    int32_t x34;
+    int32_t x34;         // +0x34: records consumed, less one
     uint8_t pause;       // +0x38
     uint8_t started;     // +0x39: the guest has started the mission
     uint8_t pad[2];
-    int32_t ack;         // +0x3C: records consumed = acknowledged
+    int32_t ack;         // +0x3C: next record number it waits for, less one (the stock branch prunes by it)
     uint64_t mask;       // +0x40: bit i = record (ack + 1 + i) is held out of order
     int32_t x48, x4C, x50, x54;
-    int32_t need;        // +0x58: next record number it waits for, minus 1
 };
 #pragma pack(pop)
 
@@ -90,9 +94,13 @@ struct Net {
     int32_t nextSend[kPlayers];       // host: next record number guest p has not been sent
     uint8_t skins[kPlayers][kSkins], skinsHave, skinsApplied;
     Ext ext[kExtSlots];
+    int32_t clock;                   // host: counts the resender's passes; stamps the records it sends
     // counters for the log (plain ints: the worker thread reads them)
     uint32_t stRaw[kPlayers], stSent[kPlayers], stEnc, stDec, stMerged, stSkins, stPruned;
     uint32_t stSender[4];            // sender machine indices the dispatcher saw: 0, 1, 2, other
+    uint32_t stGateOk, stGateConn, stGateWin, stGateNo;   // host: the gate let a pass through; refused
+                                                     //   because the connection is not up, its send
+                                                     //   window is full, for another reason
 };
 
 static inline void NetClear(Net& n) { memset(&n, 0, sizeof(n)); }
@@ -101,7 +109,7 @@ static inline void NetClear(Net& n) { memset(&n, 0, sizeof(n)); }
 struct Unified {
     int guests;
     uint8_t pause, started;
-    int32_t ack, need;
+    int32_t ack;
 };
 
 static inline void Unify(const Net& n, Unified& u) {
@@ -109,7 +117,6 @@ static inline void Unify(const Net& n, Unified& u) {
     u.pause = 0;
     u.started = 1;
     u.ack = 0x7FFFFFFF;
-    u.need = 0x7FFFFFFF;
     for (int p = 1; p < kPlayers; ++p) {
         if (!n.have[p]) continue;
         const Raw* r = (const Raw*)n.raw[p];
@@ -117,31 +124,54 @@ static inline void Unify(const Net& n, Unified& u) {
         u.pause |= r->pause;
         u.started &= r->started;
         if (r->ack < u.ack) u.ack = r->ack;
-        if (r->need < u.need) u.need = r->need;
     }
     if (u.guests == 0) {
         u.started = 0;
         u.ack = 0;
-        u.need = 0;
     }
 }
 
-// The records the host sends one guest in one pass: the ones the guest has not been sent yet, up to
-// kPerGuest; room left is given to the oldest records still in the queue again, as the stock
-// resender does for its one client. The queue holds the numbers first..last; `next` is where this
-// guest is, `ack` what it has confirmed. `nextOut` is where it is afterwards.
-static inline int PlanSend(int32_t first, int32_t last, int32_t next, int32_t ack, int32_t out[kPerGuest],
-                           int32_t* nextOut) {
-    if (last < first) {
-        *nextOut = next;
-        return 0;
-    }
+// The records the host sends one guest in one pass (kPerGuest at most, as the stock resender for
+// its one client): first the ones the guest has not been sent yet, then the room left goes to the
+// records that were last sent longest ago - `records` is the queue, one kRecord-byte entry for
+// every number first..last, and kRecordSent in each says when it was last sent (0 = never, so a
+// record the stock resender has not touched goes first; equal times: the lower number). The queue
+// holds the numbers first..last; `next` is where this guest is, `ack` what it has confirmed
+// (records up to it are not sent again). `nextOut` is where it is afterwards.
+static inline int PlanSend(int32_t first, int32_t last, const uint8_t* records, int32_t next, int32_t ack,
+                           int32_t out[kPerGuest], int32_t* nextOut) {
+    *nextOut = next;
+    if (last < first || !records) return 0;
+    if (last - first >= kPlanMax) last = first + kPlanMax - 1;
+    const int span = (int)(last - first) + 1;
     if (next <= ack) next = ack + 1;
     if (next < first) next = first;
+    const int32_t sentUpTo = next;             // records below it went to this guest before
+    uint8_t chosen[kPlanMax];
+    memset(chosen, 0, sizeof(chosen));
     int n = 0;
-    for (; n < kPerGuest && next <= last; ++next) out[n++] = next;
+    for (; n < kPerGuest && next <= last; ++next) {
+        out[n++] = next;
+        chosen[next - first] = 1;
+    }
     *nextOut = next;
-    for (int32_t r = first; n < kPerGuest && r <= last; ++r) out[n++] = r;
+    for (; n < kPerGuest; ++n) {
+        int best = -1;
+        int32_t bestSent = 0;
+        for (int i = 0; i < span; ++i) {
+            if (chosen[i]) continue;
+            const int32_t number = first + i;
+            if (number >= sentUpTo || number <= ack) continue;    // never sent to it / acknowledged
+            const int32_t sent = *(const int32_t*)(records + (size_t)i * kRecord + kRecordSent);
+            if (best < 0 || sent < bestSent) {                   // scanning upwards, ties keep the lower number
+                best = i;
+                bestSent = sent;
+            }
+        }
+        if (best < 0) break;
+        out[n] = first + best;
+        chosen[best] = 1;
+    }
     return n;
 }
 

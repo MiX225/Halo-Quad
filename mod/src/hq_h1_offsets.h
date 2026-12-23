@@ -64,6 +64,29 @@
 #define H1M_JOINER         0x138        // i32: machine being joined (-1)
 #define H1MCC_MEMBER_COUNT 0x128       // in S: i32 count of the member array at S+0x120
 
+// ---- the engine's channel to one machine, read-only (for the log; decoded 2026-12-23 from the
+// resender's gate FUN_1801d15b0 and the network update FUN_1803f2740). The machine records above are
+// the engine's channels; M+0x58[machine] is the index of a machine's channel there. The transport
+// T keeps the connections, and every connection one transport channel with a send window.
+#define H1M_CHANNELS       0x48         // -> the channel records (the same array as H1M_MACHINES)
+#define H1M_CHAN_OF        0x58         // i32[32]: channel index of a machine (-1 = none)
+#define H1M_TRANSPORT      0x118        // -> T
+#define H1C_CONN           0x4C         // in a channel record: i32 connection index in T
+#define H1T_TCHANNELS      0x10         // T: -> transport channel records of 0x118 bytes
+#define H1T_CONNS          0x20         // T: -> connection records of 0x38 bytes
+#define H1T_STREAMS        0x38         // T: -> stream records of 0xD0 bytes (count at T+0x40)
+#define H1K_FLAGS          0x00         // in a connection record: byte, bit 0 = valid
+#define H1K_STATE          0x04         // i32: 2 = established (the gate insists on it)
+#define H1K_TCHANNEL       0x0C         // i32: its transport channel index
+#define H1X_SEQ            0x74         // in a transport channel record: u8 next packet number
+#define H1X_ACKED          0x88         // u8 last packet number the peer confirmed; the gate lets a
+                                        //   packet through while (i8)(seq - acked) < 0x20
+#define H1X_STREAM         0x30         // i32 stream index (-1 = none)
+#define H1S_FLAGS          0x00         // in a stream record: byte
+#define H1S_LAST_TX        0x78         // u16 low word of GetTickCount: the last packet handed to
+#define H1S_LAST_RX        0x7A         //   the platform / received from it. H1's own "connection
+                                        //   interrupted" warning comes up a second after the latter
+
 // ---- graphics (decoded 2026-12-20 from the per-frame function around halo1+0x8A461..0x8AC41):
 // every frame the engine asks the script function CONFIG.LegacyMode for the target mode, then forces
 // classic when ANY of gfxObject != 0, gfxForceByte != 0, gfxMapValue == 0x261 or bit 2 of gfxMapFlags;
@@ -76,19 +99,26 @@
 #define H1_GFX_MAP_FLAGS   0x02B227AC   // i32: bit 2 forces classic
 
 // ---- the N-player transport (hq_h1_net.h, hq_h1_glue.h). What the stock functions are:
-//   dispatcher FUN_1800554b0(sink, sender machine, event index, -, holder): host: a RAW input
-//     becomes "the remote's" state at sink+0x30 and prunes the record queue at sink+0x18; client:
-//     MSG_DET_INPUT goes into the in-order store. holder = {+0 storage, +8 type object}
+//   dispatcher FUN_1800554b0(sink, arg2, event index, -, holder): host: a RAW input becomes "the
+//     remote's" state at sink+0x30 and prunes the record queue at sink+0x18; client: MSG_DET_INPUT
+//     goes into the in-order store. holder = {+0 storage, +8 type object}. arg2 is NOT the sender's
+//     machine index (the 2026-12-23 log: never 0..2) and the stock code never reads it
 //   record build FUN_180ab14e0(blob+0xC): two wire-form actions from the blob's slots 0 and 1 ->
 //     FUN_1800571e0: a 0x6C record {number = DAT_181b7aa70++} into the queue at 0x01BA39E8
 //   encode FUN_180057e00 / decode FUN_180057d50 (type, {storage}, bits): action 0, action 1,
 //     15-bit marker, 32-bit number; an action is a fixed 328-bit field list (FUN_180054510 /
 //     FUN_180054790); the engine's bit streams grow on their own
-//   resender FUN_180055f60: once a tick (DAT_182e3b45c), up to three records, each in its own
-//     event, to the one client; gate FUN_1801d15b0(membership, peer), flush FUN_1801d1b90
+//   resender FUN_180055f60: once between two calls of the tick (DAT_182e3b45c), the three records
+//     sent longest ago (by +0x68), each in its own event, to the one client; before them
+//     FUN_1801d15b0(membership, MACHINE index) opens a packet and FUN_1801d1b90 sends it. The gate
+//     opens the packet for the channel M+0x120 = the LAST CREATED channel, which is the one client's
+//     with two players and nobody's in particular with more. A packet only takes an event at once
+//     when the open packet is for a channel the event's mask names; otherwise the event goes into
+//     the reliable queue (FUN_1801d03a0) and leaves with the next packet built for that channel
 //   tick FUN_180056770: copies the remote state into the remote action, pushes control records,
 //     sends the skins once (1 << (1 - own peer)), applies received skins to player 1 - is_client
-//   engine send FUN_1801cfe60(channel = *(S+0x88), peer mask, event id, {storage, type})
+//   engine send FUN_1801cfe60(channel = *(S+0x88), peer mask, event id, {storage, type}); a mask
+//     bit is a channel's +8, i.e. a peer index
 #define H1N_DISPATCH      0x0554B0
 #define H1N_BUILD          0x0AB14E0
 #define H1N_ENCODE         0x057E00

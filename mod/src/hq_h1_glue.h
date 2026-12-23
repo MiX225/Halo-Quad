@@ -14,13 +14,18 @@
 //         into the side table under the record's number
 //         encode: after the stock fields, 2 bits (players 2 and 3 present) and their actions
 //         resender: replaced - every guest gets up to three records from the one it has not been
-//         sent yet
+//         sent yet, then the ones sent longest ago
 //         engine send: the skins go to every other peer (stock: to the one client)
 //   guest decode: the 2 bits and the actions go into the side table
 //         after the stock merge: slots 2 and 3 of the blob come from the side table
 //         engine send: everything goes to the host (stock: 1 - own peer)
 //   both  tick: when the stock code would apply skins, every known player's skins go into that
 //         player's record (stock: the last received skins go into player 1 - is_client)
+//
+// The log (2026-12-23, first run of the transport in the game): while the transport works, ten
+// lines a second say what the engine's channel to the other player looks like - the connection's
+// state, the send window the gate insists on, and how long ago the last packet left and arrived.
+// When a hook faults, the line says where and doing what.
 #pragma once
 #include <intrin.h>
 #include "hq_h1_net.h"
@@ -34,9 +39,16 @@ struct H1Net {
     int32_t synthSeq;           // host: rising sequence numbers for the RAW inputs the stock code sees
     int32_t lastPopped;         // guest: the record the stock merge has just taken
     int popped;
-    int32_t peers[hq_h1::kPlayers];   // host: the guests' peer indices
+    int32_t peers[hq_h1::kPlayers];      // host: the guests' peer indices (bits of a packet mask)
+    int32_t machines[hq_h1::kPlayers];   // ... and their machine indices (what the gate takes)
     int peerCount;
+    HMODULE self;               // this module: to name the module a fault was in
+    int stage, stageIndex;      // host: what the resender is doing, and with which record
     hq_h1::Net net;
+    // the exception a hook caught (filled in by the filter, logged by H1nFail)
+    uint32_t excCode, excKind;  // kind: 0 read, 1 write, 8 execute, other = -1
+    uint64_t excAddr, excAccess;
+    int excStage, excIndex;
     // the engine's functions (orig = the entry that was replaced, through its trampoline)
     int64_t (*dispatch)(void*, int64_t, int32_t, int64_t, void*);
     void (*build)(uint8_t*);
@@ -60,6 +72,12 @@ static inline uint8_t* H1nAt(uint32_t rva) { return g_h1n.base + rva; }
 static inline int32_t H1nI32(uint32_t rva) { return *(int32_t*)(g_h1n.base + rva); }
 static inline uint64_t H1nU64(uint32_t rva) { return *(uint64_t*)(g_h1n.base + rva); }
 
+// The resender's steps, for the log when it faults
+static const char* const kH1nStages[] = {
+    "", "reading the record queue", "creating the record storage", "asking the gate", "copying a record",
+    "sending a record", "flushing", "freeing the record storage",
+};
+
 static void H1nStop(const char* why) {
     const hq_h1::Net& n = g_h1n.net;
     Log("halo1 net4: off (%s); raw inputs %u/%u/%u, records sent %u/%u/%u, extended %u, decoded %u,"
@@ -69,13 +87,56 @@ static void H1nStop(const char* why) {
     g_h1n.net.active = 0;
 }
 
-static void H1nFail(const char* what, uint32_t code) {
+// Where a faulting address is
+static const char* H1nModuleOf(uint64_t addr, uint32_t* offset) {
+    HMODULE m = NULL;
+    const uint64_t base = (uint64_t)(uintptr_t)g_h1n.base;
+    if (addr >= base && addr < base + 0x10000000ull) {
+        *offset = (uint32_t)(addr - base);
+        return "halo1.dll";
+    }
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCWSTR)addr, &m) && m) {
+        *offset = (uint32_t)(addr - (uint64_t)(uintptr_t)m);
+        return m == g_h1n.self ? "WTSAPI32.dll" : "another module";
+    }
+    *offset = 0;
+    return "no module";
+}
+
+// Engine thread, in the handler of a hook's __except: the transport is off for this session
+static void H1nFail(const char* what) {
     if (!g_h1n.net.active) return;
     H1nStop("exception");
     g_h1n.failed = g_h1n.session;
     Log("halo1 net4: exception %08lX in the %s - the stock transport is used for the rest of this session;"
         " the other players need the same setting",
-        (unsigned long)code, what);
+        (unsigned long)g_h1n.excCode, what);
+    uint32_t offset = 0;
+    const char* module = H1nModuleOf(g_h1n.excAddr, &offset);
+    static const char* const kinds[] = {"read", "write", "execute"};
+    const char* kind = g_h1n.excKind < 3 ? kinds[g_h1n.excKind] : "access";
+    if (g_h1n.excStage > 0 && g_h1n.excStage < (int)(sizeof(kH1nStages) / sizeof(kH1nStages[0]))) {
+        Log("halo1 net4:   fault at %s+%x (%s record %d), %s address %llx; %d records queued",
+            module, (unsigned)offset, kH1nStages[g_h1n.excStage], g_h1n.excIndex, kind,
+            (unsigned long long)g_h1n.excAccess, H1nI32(H1N_OUT_QUEUE + 8));
+    } else {
+        Log("halo1 net4:   fault at %s+%x, %s address %llx", module, (unsigned)offset, kind,
+            (unsigned long long)g_h1n.excAccess);
+    }
+}
+
+// The filter of every hook's __except: keeps what happened, lets the handler run
+static int H1nFilter(LPEXCEPTION_POINTERS ep) noexcept {
+    const EXCEPTION_RECORD* r = ep->ExceptionRecord;
+    g_h1n.excCode = r->ExceptionCode;
+    g_h1n.excAddr = (uint64_t)(uintptr_t)r->ExceptionAddress;
+    g_h1n.excAccess = r->NumberParameters >= 2 ? (uint64_t)r->ExceptionInformation[1] : 0;
+    g_h1n.excKind = (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 1)
+                        ? (uint32_t)r->ExceptionInformation[0] : (uint32_t)-1;
+    g_h1n.excStage = g_h1n.stage;
+    g_h1n.excIndex = g_h1n.stageIndex;
+    return EXCEPTION_EXECUTE_HANDLER;
 }
 
 // M = *(S+0x30): the membership, 0 without a session
@@ -120,7 +181,13 @@ static void H1nOthers() {
             continue;
         }
         g_h1n.net.guests |= (uint8_t)(1u << p);
-        if (g_h1n.net.role == 0 && g_h1n.peerCount < hq_h1::kPlayers) g_h1n.peers[g_h1n.peerCount++] = p;
+        for (int32_t i = 0; i < count && g_h1n.net.role == 0 && g_h1n.peerCount < hq_h1::kPlayers; ++i) {
+            if (i != local && peer[i] == p && (flags[i] & 3) == 3) {
+                g_h1n.peers[g_h1n.peerCount] = p;
+                g_h1n.machines[g_h1n.peerCount] = i;
+                ++g_h1n.peerCount;
+            }
+        }
     }
 }
 
@@ -160,7 +227,8 @@ static inline void* H1nPayload(void* holder) {
     return get(type, holder);
 }
 
-// A new storage block for an event of the type: vtable[0] (type, &storage)
+// A new storage block for an event of the type: vtable[0] (type, &storage). The constructor only
+// writes the storage pointer (FUN_180058050 -> FUN_180059ca0), so one pointer is the whole holder
 static inline void* H1nCreate(uint32_t typeRva) {
     void* type = H1nAt(typeRva);
     void* storage = NULL;
@@ -266,8 +334,8 @@ static int64_t H1nDispatch(void* sink, int64_t sender, int32_t ev, int64_t p4, v
     if (!g_h1n.net.active) return g_h1n.dispatch(sink, sender, ev, p4, holder);
     __try {
         return H1nDispatchBody(sink, sender, ev, p4, holder);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        H1nFail("event dispatcher", GetExceptionCode());
+    } __except (H1nFilter(GetExceptionInformation())) {
+        H1nFail("event dispatcher");
         return g_h1n.dispatch(sink, sender, ev, p4, holder);
     }
 }
@@ -279,6 +347,7 @@ static void H1nBuild(uint8_t* slots) {
         g_h1n.build(slots);
         return;
     }
+    g_h1n.stage = 0;
     __try {
         uint32_t* mask = (uint32_t*)(slots - 4);
         uint32_t bits = *mask | 1;
@@ -299,8 +368,8 @@ static void H1nBuild(uint8_t* slots) {
         e->valid = 1;
         g_h1n.build(slots);
         if (H1nI32(H1_DET_FRAME) == number) e->valid = 0;   // nothing was built (no guest joined)
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        H1nFail("record build", GetExceptionCode());
+    } __except (H1nFilter(GetExceptionInformation())) {
+        H1nFail("record build");
     }
 }
 
@@ -318,8 +387,8 @@ static void H1nEncode(void* type, void** storage, void* bits) {
         if (present & 1) g_h1n.actionEnc((void*)e->a2, bits, NULL);
         if (present & 2) g_h1n.actionEnc((void*)e->a3, bits, NULL);
         ++n.stEnc;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        H1nFail("record encode", GetExceptionCode());
+    } __except (H1nFilter(GetExceptionInformation())) {
+        H1nFail("record encode");
     }
 }
 
@@ -345,8 +414,8 @@ static void H1nDecode(void* type, void* bits, void** storage) {
         e->mask = (uint8_t)(present << 2);
         e->valid = 1;
         ++n.stDec;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        H1nFail("record decode", GetExceptionCode());
+    } __except (H1nFilter(GetExceptionInformation())) {
+        H1nFail("record decode");
     }
 }
 
@@ -373,8 +442,8 @@ static void H1nPostMerge(uint8_t* blob, uint32_t* mask) {
         if (e->mask & 8) hq_h1::SlotFrom(slots + 3 * hq_h1::kAction, e->a3);
         *mask |= e->mask;
         ++n.stMerged;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        H1nFail("merge", GetExceptionCode());
+    } __except (H1nFilter(GetExceptionInformation())) {
+        H1nFail("merge");
     }
 }
 
@@ -396,13 +465,79 @@ static void H1nSkins() {
 
 static int64_t H1nTick() {
     if (!g_h1n.installed || !g_optH1Net) return g_h1n.tick();
+    g_h1n.stage = 0;
     __try {
         H1nRefresh();
         if (g_h1n.net.active) H1nSkins();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        H1nFail("coop tick", GetExceptionCode());
+    } __except (H1nFilter(GetExceptionInformation())) {
+        H1nFail("coop tick");
     }
     return g_h1n.tick();
+}
+
+// ---- what the resender's gate (FUN_1801d15b0) looks at for a machine: its connection, and the
+// stream the packets of that connection leave and arrive on. Read-only.
+struct H1nLink {
+    int known;                 // 0 when the engine's tables do not say
+    uint32_t connFlags;        // bit 0 = valid
+    int32_t connState;         // 2 = established: the gate returns at once without it
+    int window;                // packets sent and not confirmed; 0x20 closes the gate
+    int32_t stream;            // -1 = none
+    uint8_t flags;
+    uint16_t lastTx, lastRx;   // low word of GetTickCount: the last packet sent / received
+};
+
+static int H1nLinkBody(int32_t machine, H1nLink* out) {
+    memset(out, 0, sizeof(*out));
+    out->stream = -1;
+    const uint64_t M = H1nM();
+    if (!M || machine < 0 || machine >= 32) return 0;
+    const int32_t channel = *(const int32_t*)(M + H1M_CHAN_OF + (size_t)machine * 4);
+    const uint8_t* const channels = *(const uint8_t* const*)(M + H1M_CHANNELS);
+    const uint8_t* const T = *(const uint8_t* const*)(M + H1M_TRANSPORT);
+    if (!channels || !T || channel < 0 || channel > 63) return 0;
+    const int32_t conn = *(const int32_t*)(channels + (size_t)channel * H1M_MACHINE_SIZE + H1C_CONN);
+    const uint8_t* const conns = *(const uint8_t* const*)(T + H1T_CONNS);
+    if (!conns || conn < 0 || conn > 1023) return 0;
+    const uint8_t* const k = conns + (size_t)conn * 0x38;
+    const int32_t tch = *(const int32_t*)(k + H1K_TCHANNEL);
+    const uint8_t* const tchannels = *(const uint8_t* const*)(T + H1T_TCHANNELS);
+    if (!tchannels || tch < 0 || tch > 1023) return 0;
+    const uint8_t* const x = tchannels + (size_t)tch * H1M_MACHINE_SIZE;
+    out->connFlags = *(const uint8_t*)(k + H1K_FLAGS);
+    out->connState = *(const int32_t*)(k + H1K_STATE);
+    out->window = (int)(int8_t)(uint8_t)(*(const uint8_t*)(x + H1X_SEQ) - *(const uint8_t*)(x + H1X_ACKED));
+    out->stream = *(const int32_t*)(x + H1X_STREAM);
+    out->known = 1;
+    if (out->stream >= 0) {
+        const uint8_t* const streams = *(const uint8_t* const*)(T + H1T_STREAMS);
+        const int32_t count = *(const int32_t*)(T + 0x40);
+        if (streams && out->stream < count) {
+            const uint8_t* const s = streams + (size_t)out->stream * 0xD0;
+            out->flags = *s;
+            out->lastTx = *(const uint16_t*)(s + H1S_LAST_TX);
+            out->lastRx = *(const uint16_t*)(s + H1S_LAST_RX);
+        }
+    }
+    return 1;
+}
+
+// Any thread (the worker thread reads it for the log): 0 when it cannot be told
+static int H1nLinkRead(int32_t machine, H1nLink* out) {
+    __try {
+        return H1nLinkBody(machine, out);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        memset(out, 0, sizeof(*out));
+        out->stream = -1;
+        return 0;
+    }
+}
+
+// The machine the log line is about: the host's first guest, a guest's host
+static int H1nLinkMachine() {
+    if (g_h1n.net.role == 0) return g_h1n.peerCount > 0 ? g_h1n.machines[0] : -1;
+    const uint64_t M = H1nM();
+    return M ? *(const int32_t*)(M + H1M_HOST) : -1;
 }
 
 // ---- host: the resender, one guest at a time
@@ -411,38 +546,67 @@ static uint8_t H1nResendBody() {
     uint8_t* const guard = H1nAt(H1N_FLOW_FLAG);
     if (*guard != 0) return 0;                // once between two ticks, as the stock one
     *guard = 1;
+    g_h1n.stage = 0;
     *(int32_t*)H1nAt(H1N_FLOW_OK) = 0;
-    const uint64_t M = H1nM();
-    if (!H1nU64(H1_SESSION) || !M || n.role != 0 || g_h1n.peerCount == 0) return 0;
+    const uint64_t S = H1nU64(H1_SESSION), M = H1nM();
+    if (!S || !M || n.role != 0 || g_h1n.peerCount == 0) return 0;
     *(int32_t*)H1nAt(H1N_FLOW_OK) = H1nI32(H1_DET_SEQ) - H1nI32(H1N_OUT_BASE) < 0x40;
-    const uint8_t* const records = *(const uint8_t* const*)H1nAt(H1N_OUT_QUEUE);
+    g_h1n.stage = 1;
+    uint8_t* const records = *(uint8_t* const*)H1nAt(H1N_OUT_QUEUE);
     const int32_t count = H1nI32(H1N_OUT_QUEUE + 8);
-    if (!records || count <= 0) return 0;
+    if (!records || count <= 0) {
+        g_h1n.stage = 0;
+        return 0;
+    }
     const int32_t first = *(const int32_t*)(records + 0x64);
     const int32_t last = *(const int32_t*)(records + (size_t)(count - 1) * hq_h1::kRecord + 0x64);
+    g_h1n.stage = 2;
     void* storage = H1nCreate(H1N_TYPE_REC);       // one storage for the whole pass, as the stock one
-    if (!storage) return 0;
+    if (!storage) {
+        g_h1n.stage = 0;
+        return 0;
+    }
     int sent = 0;
     for (int i = 0; i < g_h1n.peerCount; ++i) {
         const int32_t p = g_h1n.peers[i];
         const int32_t ack = n.have[p] ? ((const hq_h1::Raw*)n.raw[p])->ack : -1;
         int32_t plan[hq_h1::kPerGuest], next = n.nextSend[p];
-        const int k = hq_h1::PlanSend(first, last, next, ack, plan, &next);
+        const int k = hq_h1::PlanSend(first, last, records, next, ack, plan, &next);
         n.nextSend[p] = next;
         if (k <= 0) continue;
-        if (!g_h1n.gate((void*)M, p)) continue;
+        // What the gate will see, for the log: it says nothing when it refuses
+        H1nLink link;
+        const int why = !H1nLinkRead(g_h1n.machines[i], &link) ? 3
+                       : !(link.connFlags & 1) || link.connState != 2 ? 1
+                       : link.window >= 0x20 ? 2 : 0;
+        g_h1n.stage = 3;
+        if (!g_h1n.gate((void*)M, g_h1n.machines[i])) {
+            if (why == 1) ++n.stGateConn;
+            else if (why == 2) ++n.stGateWin;
+            else ++n.stGateNo;
+            continue;
+        }
+        ++n.stGateOk;
         for (int j = 0; j < k; ++j) {
             const int32_t index = plan[j] - first;
             if (index < 0 || index >= count) continue;
+            g_h1n.stageIndex = plan[j];
+            g_h1n.stage = 4;
             memcpy(storage, records + (size_t)index * hq_h1::kRecord, hq_h1::kRecord);
+            g_h1n.stage = 5;
             H1nSendStorage(H1N_TYPE_REC, storage, 1u << p, H1nI32(H1_EV_DET));
+            // as the stock resender: the record's time of last send, so the oldest go first
+            *(int32_t*)(records + (size_t)index * hq_h1::kRecord + hq_h1::kRecordSent) = ++n.clock;
             ++n.stSent[p];
             ++sent;
         }
+        g_h1n.stage = 6;
         g_h1n.flush((void*)M);                    // one packet per guest and pass
         *(int32_t*)H1nAt(H1N_FLUSHED) = -1;
     }
+    g_h1n.stage = 7;
     H1nFree(H1N_TYPE_REC, storage);
+    g_h1n.stage = 0;
     return sent ? 1 : 0;
 }
 
@@ -450,8 +614,9 @@ static uint8_t H1nResend() {
     if (!g_h1n.net.active || g_h1n.net.role != 0) return g_h1n.resend();
     __try {
         return H1nResendBody();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        H1nFail("resender", GetExceptionCode());
+    } __except (H1nFilter(GetExceptionInformation())) {
+        g_h1n.stage = 0;
+        H1nFail("resender");
         return 0;
     }
 }
@@ -500,6 +665,7 @@ static uint8_t* H1nMergeStub() {
 static void H1InstallNet(uint8_t* base) {
     memset(&g_h1n, 0, sizeof(g_h1n));
     g_h1n.base = base;
+    g_h1n.self = (HMODULE)((uintptr_t)(void*)&H1InstallNet & ~(uintptr_t)0xFFFF);
     if (!g_optH1Net) return;
     // the build of the game: every signature row as it reads in the LOADED image. Three rows hold
     // addresses, which the loader moves with the image - v0.14-h1.3 compared them with the bytes
@@ -555,20 +721,36 @@ static void H1InstallNet(uint8_t* base) {
     }
 }
 
-// The worker thread, for the log.
-static void H1NetLog() {
+// The worker thread, for the log: ten lines a second while the transport works (v0.14-h1.4 wrote
+// one at every poll, ~500 a second), and once while it waits.
+static void H1NetLog(uint32_t nowMs) {
     const hq_h1::Net& n = g_h1n.net;
     if (!g_h1n.installed) return;
+    static uint32_t lastMs;                   // this thread only
+    static int wasActive;
     if (!n.active) {
+        wasActive = 0;
         if (g_h1n.reported) return;
         g_h1n.reported = 1;
         Log("halo1 net4: hooks installed, waiting for a coop session");
         return;
     }
+    if (wasActive && nowMs - lastMs < 100) return;
+    wasActive = 1;
+    lastMs = nowMs;
+    const int32_t machine = H1nLinkMachine();
+    H1nLink link;
+    H1nLinkRead(machine, &link);
+    const uint16_t now = (uint16_t)GetTickCount();
+    const int txAge = link.known ? (int)(int16_t)(uint16_t)(now - link.lastTx) : -1;
+    const int rxAge = link.known ? (int)(int16_t)(uint16_t)(now - link.lastRx) : -1;
     Log("halo1 net4: %s, others %x | raw inputs %u/%u/%u, records sent %u/%u/%u, next %d/%d/%d | extended %u,"
-        " decoded %u, merged %u, pruned %u | skins have %x, applied %x | sender machines %u/%u/%u/%u",
+        " decoded %u, merged %u, pruned %u | skins have %x, applied %x | gates ok %u (refused: connection %u,"
+        " window %u, other %u) | link to machine %d: %s, state %d, window %d, last packet sent %d ms ago,"
+        " received %d ms ago | sender machines %u/%u/%u/%u",
         n.role == 0 ? "host" : "guest", (unsigned)n.guests, n.stRaw[1], n.stRaw[2], n.stRaw[3], n.stSent[1],
         n.stSent[2], n.stSent[3], n.nextSend[1], n.nextSend[2], n.nextSend[3], n.stEnc, n.stDec, n.stMerged,
-        n.stPruned, (unsigned)n.skinsHave, (unsigned)n.skinsApplied, n.stSender[0], n.stSender[1], n.stSender[2],
-        n.stSender[3]);
+        n.stPruned, (unsigned)n.skinsHave, (unsigned)n.skinsApplied, n.stGateOk, n.stGateConn, n.stGateWin,
+        n.stGateNo, machine, link.known ? "known" : "unknown", link.connState, link.window, txAge, rxAge,
+        n.stSender[0], n.stSender[1], n.stSender[2], n.stSender[3]);
 }

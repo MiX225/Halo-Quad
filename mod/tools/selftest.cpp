@@ -36,7 +36,7 @@ static int g_optH1Net = 1;
 static void Log(const char* fmt, ...);
 #include "../src/hq_h1_glue.h"
 
-static char g_h1Log[96][200];
+static char g_h1Log[96][512];
 static int g_h1LogCount;
 static void Log(const char* fmt, ...) {
     if (g_h1LogCount >= 96) return;
@@ -306,7 +306,6 @@ static void H1CraftRaw(hq_h1::Raw& r, int p, uint8_t pause, uint8_t started, int
     r.pause = pause;
     r.started = started;
     r.ack = ack;
-    r.need = ack;
     r.x34 = ack - 1;                          // FUN_180056420: its consumed counter, less one
 }
 
@@ -550,11 +549,45 @@ static int TestH1Glue(const wchar_t* path) {
             ++fails;
         }
         const int hostSent = g_m.sentCount;
-        g_h1LogCount = 0;
-        H1NetLog();
-        if (g_h1LogCount != 1 || !strstr(g_h1Log[0], "net4: host") || !strstr(g_h1Log[0], "records sent 12/")) {
-            printf("  FAIL %d players: log line \"%s\"\n", machines, g_h1LogCount ? g_h1Log[0] : "");
+        // every record the passes sent carries the resender's stamp in the stock field (+0x68): the
+        // 12 sends went to as many different records as there are (never-sent ones first)
+        int stamped = 0;
+        for (int i = 0; i < *queued; ++i)
+            stamped += *(int32_t*)(g_wQueue + (size_t)i * hq_h1::kRecord + hq_h1::kRecordSent) != 0;
+        if (g_h1n.net.stGateOk != (uint32_t)(4 * guests) || g_h1n.net.stGateConn || g_h1n.net.stGateWin ||
+            g_h1n.net.stGateNo || stamped != *queued) {
+            printf("  FAIL %d players, resender: gates ok %u (refused %u/%u/%u), %d of %d records stamped\n", machines,
+                   g_h1n.net.stGateOk, g_h1n.net.stGateConn, g_h1n.net.stGateWin, g_h1n.net.stGateNo, stamped, *queued);
             ++fails;
+        }
+        g_h1LogCount = 0;
+        H1NetLog(1000 * machines);                      // the worker thread's call: once, then every 100 ms
+        H1NetLog(1000 * machines + 50);
+        char wantGates[80];
+        sprintf_s(wantGates, "gates ok %d (refused: connection 0, window 0, other 0)", 4 * guests);
+        if (g_h1LogCount != 1 || !strstr(g_h1Log[0], "net4: host") || !strstr(g_h1Log[0], "records sent 12/") ||
+            !strstr(g_h1Log[0], wantGates) || !strstr(g_h1Log[0], "link to machine 1: unknown")) {
+            printf("  FAIL %d players: %d log lines, first \"%s\"\n", machines, g_h1LogCount, g_h1LogCount ? g_h1Log[0] : "");
+            ++fails;
+        }
+        if (machines == 2) {
+            // a fault inside the resender is caught: the transport switches itself off for the session
+            // and the log says where it happened and doing what
+            uint8_t* const savedData = *(uint8_t**)H1nAt(H1N_OUT_QUEUE);
+            *(uint8_t**)H1nAt(H1N_OUT_QUEUE) = (uint8_t*)(uintptr_t)0x1000;   // unmapped: the first record cannot be read
+            *(uint8_t*)H1nAt(H1N_FLOW_FLAG) = 0;
+            g_h1LogCount = 0;
+            const uint8_t faulted = resend();
+            *(uint8_t**)H1nAt(H1N_OUT_QUEUE) = savedData;
+            const int lines = H1Logged("halo1 net4:");
+            if (faulted != 0 || g_h1n.net.active || g_h1n.failed != g_h1n.session ||
+                H1Logged("exception C0000005 in the resender") != 1 || H1Logged("fault at WTSAPI32.dll+") != 1 ||
+                H1Logged("reading the record queue") != 1 || H1Logged("read address 1064") != 1 || lines != 3) {
+                printf("  FAIL %d players: a fault in the resender: returned %u, active %d, %d lines\n", machines,
+                       (unsigned)faulted, g_h1n.net.active, lines);
+                for (int i = 0; i < g_h1LogCount; ++i) printf("   %s\n", g_h1Log[i]);
+                ++fails;
+            }
         }
         // ---- every guest reads what it was sent, pops the records, merges them into its blob
         for (int p = 1; p < machines; ++p) {
@@ -1157,8 +1190,8 @@ static int TestH1Net() {
     // the RAW input has the engine's layout
     check(sizeof(Raw) == kRawSize && offsetof(Raw, seq) == 0x30 && offsetof(Raw, pause) == 0x38 &&
               offsetof(Raw, started) == 0x39 && offsetof(Raw, ack) == 0x3C && offsetof(Raw, mask) == 0x40 &&
-              offsetof(Raw, need) == 0x58,
-          "RAW input layout");
+              kRawSize == 0x58,
+          "RAW input layout: 0x58 bytes, as the engine allocates and copies");
     check(kRecord == 0x6C && kAction == 0x30 && (kExtSlots & (kExtSlots - 1)) == 0, "record, action and table sizes");
 
     // an action survives the wire form
@@ -1195,35 +1228,62 @@ static int TestH1Net() {
     Raw* r2 = (Raw*)net.raw[2];
     Raw* r3 = (Raw*)net.raw[3];
     net.have[1] = net.have[2] = net.have[3] = 1;
-    r1->pause = 0; r1->started = 1; r1->ack = 100; r1->need = 120;
-    r2->pause = 1; r2->started = 1; r2->ack = 90;  r2->need = 200;
-    r3->pause = 0; r3->started = 0; r3->ack = 150; r3->need = 91;
+    r1->pause = 0; r1->started = 1; r1->ack = 100;
+    r2->pause = 1; r2->started = 1; r2->ack = 90;
+    r3->pause = 0; r3->started = 0; r3->ack = 150;
     Unified u;
     Unify(net, u);
-    check(u.guests == 3 && u.pause == 1 && u.started == 0 && u.ack == 90 && u.need == 91,
+    check(u.guests == 3 && u.pause == 1 && u.started == 0 && u.ack == 90,
           "pause OR, started AND, smallest acknowledgement");
     net.have[2] = 0;      // guest 2 left
     Unify(net, u);
-    check(u.guests == 2 && u.pause == 0 && u.ack == 100 && u.need == 91, "a guest that left does not count");
+    check(u.guests == 2 && u.pause == 0 && u.ack == 100, "a guest that left does not count");
     memset(net.have, 0, sizeof(net.have));
     Unify(net, u);
     check(u.guests == 0 && u.started == 0 && u.ack == 0, "no guest: not started, nothing acknowledged");
 
-    // what one guest is sent
+    // what one guest is sent. A queue of records 5..19 with their times of last send
+    uint8_t queue[16 * kRecord];
     int32_t plan[kPerGuest], next = 0;
-    check(PlanSend(11, 10, 11, 9, plan, &next) == 0 && next == 11, "empty queue: nothing");
-    check(PlanSend(10, 12, 13, 9, plan, &next) == 3 && plan[0] == 10 && plan[1] == 11 && plan[2] == 12 && next == 13,
-          "nothing new: the three oldest again");
-    check(PlanSend(10, 13, 13, 9, plan, &next) == 3 && plan[0] == 13 && plan[1] == 10 && plan[2] == 11 && next == 14,
+    memset(queue, 0, sizeof(queue));
+    for (int i = 0; i < 16; ++i) *(int32_t*)(queue + (size_t)i * kRecord + 0x64) = 5 + i;
+    auto sent = [&](int number, int32_t t) { *(int32_t*)(queue + (size_t)(number - 5) * kRecord + kRecordSent) = t; };
+    check(PlanSend(11, 10, queue, 11, 9, plan, &next) == 0 && next == 11, "empty queue: nothing");
+    check(PlanSend(10, 12, queue, 13, 9, plan, &next) == 3 && plan[0] == 10 && plan[1] == 11 && plan[2] == 12 && next == 13,
+          "nothing new, all never sent: the three lowest again");
+    check(PlanSend(10, 13, queue, 13, 9, plan, &next) == 3 && plan[0] == 13 && plan[1] == 10 && plan[2] == 11 && next == 14,
           "a new record first, then the oldest");
-    check(PlanSend(10, 19, 11, 9, plan, &next) == 3 && plan[0] == 11 && plan[1] == 12 && plan[2] == 13 && next == 14,
+    check(PlanSend(10, 19, queue, 11, 9, plan, &next) == 3 && plan[0] == 11 && plan[1] == 12 && plan[2] == 13 && next == 14,
           "a guest far behind: the next three in order");
-    check(PlanSend(10, 12, 5, 9, plan, &next) == 3 && plan[0] == 10 && next == 13, "behind the queue: from its first record");
-    check(PlanSend(10, 12, 10, 11, plan, &next) == 3 && plan[0] == 12 && plan[1] == 10 && plan[2] == 11 && next == 13,
-          "behind its own acknowledgement: the unconfirmed one, then the oldest");
-    check(PlanSend(10, 12, 12, 9, plan, &next) == 3 && plan[0] == 12 && plan[1] == 10 && plan[2] == 11 && next == 13,
+    check(PlanSend(10, 12, queue, 5, 9, plan, &next) == 3 && plan[0] == 10 && plan[1] == 11 && plan[2] == 12 && next == 13,
+          "behind the queue: from its first record");
+    check(PlanSend(10, 12, queue, 10, 11, plan, &next) == 1 && plan[0] == 12 && next == 13,
+          "behind its own acknowledgement: only the unconfirmed record, not the two confirmed ones");
+    check(PlanSend(10, 12, queue, 12, 9, plan, &next) == 3 && plan[0] == 12 && plan[1] == 10 && plan[2] == 11 && next == 13,
           "one new record, two old ones");
-    check(PlanSend(5, 300, 301, -1, plan, &next) == 3 && plan[0] == 5 && plan[1] == 6 && plan[2] == 7, "no acknowledgement yet: from the first");
+    check(PlanSend(5, 20, queue, 21, -1, plan, &next) == 3 && plan[0] == 5 && plan[1] == 6 && plan[2] == 7,
+          "no acknowledgement yet: from the first");
+    uint8_t* big = (uint8_t*)calloc(kPlanMax, kRecord);                   // a queue longer than one pass may look at
+    for (int i = 0; i < kPlanMax; ++i) *(int32_t*)(big + (size_t)i * kRecord + 0x64) = i;
+    check(big && PlanSend(0, kPlanMax + 488, big, kPlanMax, -1, plan, &next) == 3 && plan[0] == 0 && plan[1] == 1 &&
+              plan[2] == 2 && next == kPlanMax,
+          "a queue of more than kPlanMax records: only the first kPlanMax are looked at");
+    free(big);
+    // 10..15 were all sent to this guest; the stamp says how long ago: the oldest go first, equal
+    // stamps by number, and what the resender just sent is the last to go again
+    uint8_t six[6 * kRecord];
+    memset(six, 0, sizeof(six));
+    for (int i = 0; i < 6; ++i) *(int32_t*)(six + (size_t)i * kRecord + 0x64) = 10 + i;
+    auto stamp = [&](int number, int32_t t) { *(int32_t*)(six + (size_t)(number - 10) * kRecord + kRecordSent) = t; };
+    stamp(10, 50); stamp(11, 10); stamp(12, 40); stamp(13, 10); stamp(14, 30); stamp(15, 20);
+    check(PlanSend(10, 15, six, 16, 9, plan, &next) == 3 && plan[0] == 11 && plan[1] == 13 && plan[2] == 15 && next == 16,
+          "retransmits: sent longest ago first");
+    stamp(11, 60); stamp(13, 60); stamp(15, 60);                                   // the resender stamps what it sent
+    check(PlanSend(10, 15, six, 16, 9, plan, &next) == 3 && plan[0] == 14 && plan[1] == 12 && plan[2] == 10 && next == 16,
+          "retransmits: the next pass takes the next oldest, as the stock resender");
+    stamp(12, 0);                                                                 // never sent to this guest (a hole)
+    check(PlanSend(10, 15, six, 16, 9, plan, &next) == 3 && plan[0] == 12 && plan[1] == 14 && plan[2] == 10 && next == 16,
+          "a record without a stamp goes before every other");
 
     // who takes part
     uint32_t flags[8] = {3, 0, 3, 1, 3, 0, 0, 0};
