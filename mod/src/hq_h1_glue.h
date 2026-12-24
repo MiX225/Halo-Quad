@@ -22,9 +22,9 @@
 //   both  tick: when the stock code would apply skins, every known player's skins go into that
 //         player's record (stock: the last received skins go into player 1 - is_client)
 //
-// The log (2026-12-23, first run of the transport in the game): while the transport works, ten
-// lines a second say what the engine's channel to the other player looks like - the connection's
-// state, the send window the gate insists on, and how long ago the last packet left and arrived.
+// The log: while the transport works, ten lines a second say what the engine's channel to the other
+// player looks like - the connection's state, the send window the gate insists on, and how long ago
+// the last packet left and arrived (2026-12-24: on a guest too; v0.14-h1.5 said "unknown" there).
 // When a hook faults, the line says where and doing what.
 #pragma once
 #include <intrin.h>
@@ -62,7 +62,10 @@ struct H1Net {
     void (*actionDec)(void*, void*);
     void (*bitsWrite)(void*, uint32_t, uint32_t);
     void (*bitsRead)(void*, uint32_t*, uint32_t);
-    int64_t (*gate)(void*, int32_t);
+    // FUN_1801d15b0 answers in the LOW BYTE only (mov al,1 / xor al,al): what the register holds above it
+    // is left over from the last call inside. v0.14-h1.5 read the whole register, took a closed gate for
+    // an open one and queued 2700 copies of two records while a guest was loading (2026-12-24)
+    uint8_t (*gate)(void*, int32_t);
     void (*flush)(void*);
     void (*erase)(void*, int32_t, int32_t);
 };
@@ -479,6 +482,7 @@ static int64_t H1nTick() {
 // stream the packets of that connection leave and arrive on. Read-only.
 struct H1nLink {
     int known;                 // 0 when the engine's tables do not say
+    int step;                  // ... and where the lookup stopped (kH1nLinkSteps)
     uint32_t connFlags;        // bit 0 = valid
     int32_t connState;         // 2 = established: the gate returns at once without it
     int window;                // packets sent and not confirmed; 0x20 closes the gate
@@ -486,23 +490,27 @@ struct H1nLink {
     uint8_t flags;
     uint16_t lastTx, lastRx;   // low word of GetTickCount: the last packet sent / received
 };
+static const char* const kH1nLinkSteps[] = {
+    "", "no membership", "no channel for that machine", "no connection record", "no transport channel",
+    "a fault while reading",
+};
 
 static int H1nLinkBody(int32_t machine, H1nLink* out) {
     memset(out, 0, sizeof(*out));
     out->stream = -1;
     const uint64_t M = H1nM();
-    if (!M || machine < 0 || machine >= 32) return 0;
+    if (!M || machine < 0 || machine >= 32) { out->step = 1; return 0; }
     const int32_t channel = *(const int32_t*)(M + H1M_CHAN_OF + (size_t)machine * 4);
     const uint8_t* const channels = *(const uint8_t* const*)(M + H1M_CHANNELS);
     const uint8_t* const T = *(const uint8_t* const*)(M + H1M_TRANSPORT);
-    if (!channels || !T || channel < 0 || channel > 63) return 0;
+    if (!channels || !T || channel < 0 || channel > 63) { out->step = 2; return 0; }
     const int32_t conn = *(const int32_t*)(channels + (size_t)channel * H1M_MACHINE_SIZE + H1C_CONN);
     const uint8_t* const conns = *(const uint8_t* const*)(T + H1T_CONNS);
-    if (!conns || conn < 0 || conn > 1023) return 0;
+    if (!conns || conn < 0 || conn > 1023) { out->step = 3; return 0; }
     const uint8_t* const k = conns + (size_t)conn * 0x38;
     const int32_t tch = *(const int32_t*)(k + H1K_TCHANNEL);
     const uint8_t* const tchannels = *(const uint8_t* const*)(T + H1T_TCHANNELS);
-    if (!tchannels || tch < 0 || tch > 1023) return 0;
+    if (!tchannels || tch < 0 || tch > 1023) { out->step = 4; return 0; }
     const uint8_t* const x = tchannels + (size_t)tch * H1M_MACHINE_SIZE;
     out->connFlags = *(const uint8_t*)(k + H1K_FLAGS);
     out->connState = *(const int32_t*)(k + H1K_STATE);
@@ -529,15 +537,41 @@ static int H1nLinkRead(int32_t machine, H1nLink* out) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         memset(out, 0, sizeof(*out));
         out->stream = -1;
+        out->step = 5;
         return 0;
     }
 }
 
-// The machine the log line is about: the host's first guest, a guest's host
-static int H1nLinkMachine() {
+// The machine index the log line looks at the link of. Host: the first guest's, the index the stock
+// resender hands the gate (DAT_181be96fc, the remote machine). Guest: what the stock RAW sender
+// (FUN_180056420) hands the gate - 1 minus the peer in the local machine's record. v0.14-h1.5 took
+// M+0x34 ("the host machine") on a guest, and every guest line of the test of 2026-12-24 said "unknown"
+static int H1nLinkMachineBody() {
     if (g_h1n.net.role == 0) return g_h1n.peerCount > 0 ? g_h1n.machines[0] : -1;
     const uint64_t M = H1nM();
-    return M ? *(const int32_t*)(M + H1M_HOST) : -1;
+    if (!M) return -1;
+    const int32_t local = *(const int32_t*)(M + H1M_LOCAL);
+    const uint8_t* const records = *(const uint8_t* const*)(M + H1M_CHANNELS);
+    if (!records || local < 0 || local > 63) return -1;
+    const int stock = 1 - *(const int32_t*)(records + (size_t)local * H1M_MACHINE_SIZE + 8);
+    if (stock >= 0 && stock < 32) return stock;
+    // the stock formula is for the one guest (peer 1); with more, the host is the record of peer 0
+    // that owns a connection
+    const int32_t count = *(const int32_t*)(M + H1M_COUNT);
+    for (int32_t i = 0; i < count && i < 32; ++i) {
+        const int32_t chan = *(const int32_t*)(M + H1M_CHAN_OF + (size_t)i * 4);
+        if (chan < 0 || chan > 63) continue;
+        const uint8_t* const r = records + (size_t)chan * H1M_MACHINE_SIZE;
+        if (*(const int32_t*)(r + 8) == 0 && *(const int32_t*)(r + H1C_CONN) >= 0) return i;
+    }
+    return -1;
+}
+static int H1nLinkMachine() {
+    __try {
+        return H1nLinkMachineBody();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
 }
 
 // ---- host: the resender, one guest at a time
@@ -572,20 +606,25 @@ static uint8_t H1nResendBody() {
         const int32_t ack = n.have[p] ? ((const hq_h1::Raw*)n.raw[p])->ack : -1;
         int32_t plan[hq_h1::kPerGuest], next = n.nextSend[p];
         const int k = hq_h1::PlanSend(first, last, records, next, ack, plan, &next);
-        n.nextSend[p] = next;
-        if (k <= 0) continue;
+        if (k <= 0) {
+            n.nextSend[p] = next;
+            continue;
+        }
         // What the gate will see, for the log: it says nothing when it refuses
         H1nLink link;
         const int why = !H1nLinkRead(g_h1n.machines[i], &link) ? 3
                        : !(link.connFlags & 1) || link.connState != 2 ? 1
                        : link.window >= 0x20 ? 2 : 0;
         g_h1n.stage = 3;
+        // the answer is in the low byte alone (see H1Net): a closed gate ends this guest's pass, and
+        // what the plan had as never sent stays that way
         if (!g_h1n.gate((void*)M, g_h1n.machines[i])) {
             if (why == 1) ++n.stGateConn;
             else if (why == 2) ++n.stGateWin;
             else ++n.stGateNo;
             continue;
         }
+        n.nextSend[p] = next;
         ++n.stGateOk;
         for (int j = 0; j < k; ++j) {
             const int32_t index = plan[j] - first;
@@ -690,7 +729,7 @@ static void H1InstallNet(uint8_t* base) {
     g_h1n.actionDec = (void (*)(void*, void*))(base + H1N_ACTION_DEC);
     g_h1n.bitsWrite = (void (*)(void*, uint32_t, uint32_t))(base + H1N_BITS_WRITE);
     g_h1n.bitsRead = (void (*)(void*, uint32_t*, uint32_t))(base + H1N_BITS_READ);
-    g_h1n.gate = (int64_t (*)(void*, int32_t))(base + H1N_GATE);
+    g_h1n.gate = (uint8_t (*)(void*, int32_t))(base + H1N_GATE);
     g_h1n.flush = (void (*)(void*))(base + H1N_FLUSH);
     g_h1n.erase = (void (*)(void*, int32_t, int32_t))(base + H1N_ERASE);
     uint8_t* stub = H1nMergeStub();
@@ -744,13 +783,29 @@ static void H1NetLog(uint32_t nowMs) {
     const uint16_t now = (uint16_t)GetTickCount();
     const int txAge = link.known ? (int)(int16_t)(uint16_t)(now - link.lastTx) : -1;
     const int rxAge = link.known ? (int)(int16_t)(uint16_t)(now - link.lastRx) : -1;
+    // on a guest the engine addresses the link to the host by another index than the membership line
+    // calls the host's machine, so the two are not confused in the log
+    char linkText[128];
+    if (n.role == 0) {
+        sprintf_s(linkText, "link to machine %d: ", machine);
+    } else {
+        sprintf_s(linkText, "link to the host (index %d): ", machine);
+    }
+    if (link.known) {
+        strcat_s(linkText, "known");
+    } else {
+        strcat_s(linkText, "unknown (");
+        strcat_s(linkText, link.step > 0 && link.step < (int)(sizeof(kH1nLinkSteps) / sizeof(kH1nLinkSteps[0]))
+                           ? kH1nLinkSteps[link.step] : "not looked up");
+        strcat_s(linkText, ")");
+    }
     Log("halo1 net4: %s, others %x | raw inputs %u/%u/%u, records sent %u/%u/%u, next %d/%d/%d | extended %u,"
         " decoded %u, merged %u, pruned %u | skins have %x, applied %x | gates ok %u (refused: connection %u,"
-        " window %u, other %u) | link to machine %d: %s, state %d, window %d, last packet sent %d ms ago,"
+        " window %u, other %u) | %s, state %d, window %d, last packet sent %d ms ago,"
         " received %d ms ago | sender machines %u/%u/%u/%u",
         n.role == 0 ? "host" : "guest", (unsigned)n.guests, n.stRaw[1], n.stRaw[2], n.stRaw[3], n.stSent[1],
         n.stSent[2], n.stSent[3], n.nextSend[1], n.nextSend[2], n.nextSend[3], n.stEnc, n.stDec, n.stMerged,
         n.stPruned, (unsigned)n.skinsHave, (unsigned)n.skinsApplied, n.stGateOk, n.stGateConn, n.stGateWin,
-        n.stGateNo, machine, link.known ? "known" : "unknown", link.connState, link.window, txAge, rxAge,
+        n.stGateNo, linkText, link.connState, link.window, txAge, rxAge,
         n.stSender[0], n.stSender[1], n.stSender[2], n.stSender[3]);
 }

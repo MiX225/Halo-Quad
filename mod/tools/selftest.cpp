@@ -216,7 +216,14 @@ static int64_t MockTick() {
     return 1;
 }
 static uint8_t MockResend() { return 0; }
-static int64_t MockGate(void*, int32_t peer) { ++g_m.gates; g_m.lastGate = peer; return g_m.gateOpen; }
+// The engine's gate (FUN_1801d15b0) answers in the low byte of the register and leaves the rest as its
+// last inner call did; the mock does the same on purpose. v0.14-h1.5 read the whole register, so a
+// closed gate (0x...00) looked open
+static int64_t MockGate(void*, int32_t peer) {
+    ++g_m.gates;
+    g_m.lastGate = peer;
+    return 0x1234567800ll | (g_m.gateOpen ? 1 : 0);
+}
 static void MockFlush(void*) { ++g_m.flushes; }
 static void MockBitsWrite(void* bits, uint32_t value, uint32_t count) { ((H1TBits*)bits)->Put(value, BitsOf(count)); }
 static void MockBitsRead(void* bits, uint32_t* out, uint32_t count) { *out = ((H1TBits*)bits)->Get(BitsOf(count)); }
@@ -241,6 +248,8 @@ typedef int64_t (*FnH1Tick)();
 typedef uint8_t (*FnH1Resend)();
 
 static uint8_t g_wS[0x100], g_wM[0x200], g_wMachines[4 * H1M_MACHINE_SIZE], g_wEvents[0x80];
+// the transport under the membership: its tables, one record per machine
+static uint8_t g_wT[0x80], g_wTCh[4 * H1M_MACHINE_SIZE], g_wConn[4 * 0x38], g_wStream[4 * 0xD0];
 static uint8_t g_wQueue[64 * hq_h1::kRecord], g_wIn[8 * hq_h1::kRecord];
 static uint8_t* g_wImg;
 static hq_h1::Raw g_wRaw[4];              // the guests' RAW inputs, as their machines would send them
@@ -268,6 +277,27 @@ static void H1World(int role, int machines) {
     for (int m = 0; m < machines; ++m) {
         *(uint32_t*)(g_wMachines + m * H1M_MACHINE_SIZE) = 3;        // valid and joined
         *(int32_t*)(g_wMachines + m * H1M_MACHINE_SIZE + 8) = m;     // its peer
+    }
+    // the engine's channel to machine m is record m, on connection m and transport channel m; the
+    // window (packets unconfirmed) is 2 for machine 0 and 3 for the others
+    memset(g_wT, 0, sizeof(g_wT));
+    memset(g_wTCh, 0, sizeof(g_wTCh));
+    memset(g_wConn, 0, sizeof(g_wConn));
+    memset(g_wStream, 0, sizeof(g_wStream));
+    *(void**)(g_wM + H1M_TRANSPORT) = g_wT;
+    *(void**)(g_wT + H1T_TCHANNELS) = g_wTCh;
+    *(void**)(g_wT + H1T_CONNS) = g_wConn;
+    *(void**)(g_wT + H1T_STREAMS) = g_wStream;
+    *(int32_t*)(g_wT + 0x40) = 4;
+    for (int m = 0; m < machines; ++m) {
+        *(int32_t*)(g_wM + H1M_CHAN_OF + m * 4) = m;
+        *(int32_t*)(g_wMachines + m * H1M_MACHINE_SIZE + H1C_CONN) = m;
+        *(uint8_t*)(g_wConn + m * 0x38 + H1K_FLAGS) = 1;
+        *(int32_t*)(g_wConn + m * 0x38 + H1K_STATE) = 2;
+        *(int32_t*)(g_wConn + m * 0x38 + H1K_TCHANNEL) = m;
+        *(uint8_t*)(g_wTCh + m * H1M_MACHINE_SIZE + H1X_SEQ) = (uint8_t)(12 + m);
+        *(uint8_t*)(g_wTCh + m * H1M_MACHINE_SIZE + H1X_ACKED) = 10;
+        *(int32_t*)(g_wTCh + m * H1M_MACHINE_SIZE + H1X_STREAM) = m;
     }
     *(int32_t*)(img + H1_IS_CLIENT) = role;
     *(int16_t*)(img + H1_PLAYER_COUNT) = (int16_t)machines;
@@ -429,7 +459,8 @@ static int TestH1Glue(const wchar_t* path) {
     g_h1n.actionDec = MockActionDec;
     g_h1n.bitsWrite = MockBitsWrite;
     g_h1n.bitsRead = MockBitsRead;
-    g_h1n.gate = MockGate;
+    // installed through the byte-returning pointer: the hook must look at the low byte only
+    g_h1n.gate = (uint8_t (*)(void*, int32_t))MockGate;
     g_h1n.flush = MockFlush;
     g_h1n.erase = MockErase;
     // the record type's storage comes from the mock (the engine's allocator is not running)
@@ -560,13 +591,51 @@ static int TestH1Glue(const wchar_t* path) {
                    g_h1n.net.stGateOk, g_h1n.net.stGateConn, g_h1n.net.stGateWin, g_h1n.net.stGateNo, stamped, *queued);
             ++fails;
         }
+        // a closed gate ends the guest's pass: nothing is sent and nothing flushed, and the records the
+        // plan had as never sent stay so. The engine's gate answers in the low byte only (0x...00 when
+        // closed); v0.14-h1.5 read the whole register and sent on - in the test of 2026-12-24 that put
+        // 2700 copies of two records into the engine's queue while a guest was still loading
+        {
+            const int sentBefore = g_m.sentCount, flushesBefore = g_m.flushes;
+            int32_t nextBefore[hq_h1::kPlayers];
+            memcpy(nextBefore, g_h1n.net.nextSend, sizeof(nextBefore));
+            const uint32_t okBefore = g_h1n.net.stGateOk, winBefore = g_h1n.net.stGateWin;
+            g_m.gateOpen = 0;
+            for (int p = 1; p < machines; ++p)
+                *(uint8_t*)(g_wTCh + p * H1M_MACHINE_SIZE + H1X_ACKED) = (uint8_t)(12 + p - 0x20);   // window full
+            *(uint8_t*)H1nAt(H1N_FLOW_FLAG) = 0;
+            resend();
+            g_m.gateOpen = 1;
+            for (int p = 1; p < machines; ++p) *(uint8_t*)(g_wTCh + p * H1M_MACHINE_SIZE + H1X_ACKED) = 10;
+            if (g_m.sentCount != sentBefore || g_m.flushes != flushesBefore || g_h1n.net.stGateOk != okBefore ||
+                g_h1n.net.stGateWin != winBefore + (uint32_t)guests || g_h1n.net.stGateConn || g_h1n.net.stGateNo ||
+                memcmp(nextBefore, g_h1n.net.nextSend, sizeof(nextBefore)) != 0) {
+                printf("  FAIL %d players: a closed gate: sent %d more, flushed %d more, gates ok +%u, refused window +%u,"
+                       " connection %u, other %u, next %d/%d/%d (want 0, 0, 0, %d, 0, 0, %d/%d/%d)\n", machines,
+                       g_m.sentCount - sentBefore, g_m.flushes - flushesBefore, (unsigned)(g_h1n.net.stGateOk - okBefore),
+                       (unsigned)(g_h1n.net.stGateWin - winBefore), (unsigned)g_h1n.net.stGateConn,
+                       (unsigned)g_h1n.net.stGateNo, g_h1n.net.nextSend[1], g_h1n.net.nextSend[2], g_h1n.net.nextSend[3],
+                       guests, nextBefore[1], nextBefore[2], nextBefore[3]);
+                ++fails;
+            }
+        }
         g_h1LogCount = 0;
+        // the link in the line comes from the stream of the guest's transport channel: its times are
+        // low words of the tick count (a signed 16-bit age: up to 32 s)
+        const uint32_t nowMs = GetTickCount();
+        *(uint16_t*)(g_wStream + 1 * 0xD0 + H1S_LAST_TX) = (uint16_t)(nowMs - 30000);
+        *(uint16_t*)(g_wStream + 1 * 0xD0 + H1S_LAST_RX) = (uint16_t)(nowMs - 20000);
         H1NetLog(1000 * machines);                      // the worker thread's call: once, then every 100 ms
         H1NetLog(1000 * machines + 50);
         char wantGates[80];
-        sprintf_s(wantGates, "gates ok %d (refused: connection 0, window 0, other 0)", 4 * guests);
+        sprintf_s(wantGates, "gates ok %d (refused: connection 0, window %d, other 0)", 4 * guests, guests);
+        const char* link = g_h1LogCount ? strstr(g_h1Log[0], "link to machine 1: known, state 2, window 3, last packet sent ") : NULL;
+        int txAge = -1, rxAge = -1;
+        if (link)
+            sscanf(link, "link to machine 1: known, state 2, window 3, last packet sent %d ms ago, received %d ms ago", &txAge, &rxAge);
         if (g_h1LogCount != 1 || !strstr(g_h1Log[0], "net4: host") || !strstr(g_h1Log[0], "records sent 12/") ||
-            !strstr(g_h1Log[0], wantGates) || !strstr(g_h1Log[0], "link to machine 1: unknown")) {
+            !strstr(g_h1Log[0], wantGates) || !link ||
+            txAge < 30000 || txAge > 30100 || rxAge < 20000 || rxAge > 20100) {
             printf("  FAIL %d players: %d log lines, first \"%s\"\n", machines, g_h1LogCount, g_h1LogCount ? g_h1Log[0] : "");
             ++fails;
         }
@@ -597,6 +666,18 @@ static int TestH1Glue(const wchar_t* path) {
             if (!g_h1n.net.active || g_h1n.net.role != p || g_h1n.net.guests != wantGuests) {
                 printf("  FAIL %d players, guest %d start: active %d, role %d, guests %x\n", machines, p, g_h1n.net.active,
                        g_h1n.net.role, (unsigned)g_h1n.net.guests);
+                ++fails;
+            }
+            // the worker thread's line on a guest finds the link to the host: through the index the stock
+            // RAW sender hands the gate (v0.14-h1.5 looked up "the host machine" and said "unknown" all
+            // through the test of 2026-12-24)
+            g_h1LogCount = 0;
+            H1NetLog(1000 * machines + 500 + 100 * p);
+            char wantLink[96];
+            sprintf_s(wantLink, "link to the host (index 0): known, state 2, window 2");
+            if (g_h1LogCount != 1 || !strstr(g_h1Log[0], "net4: guest") || !strstr(g_h1Log[0], wantLink)) {
+                printf("  FAIL %d players, guest %d: %d log lines, first \"%s\"\n", machines, p, g_h1LogCount,
+                       g_h1LogCount ? g_h1Log[0] : "");
                 ++fails;
             }
             uint8_t rec[hq_h1::kRecord];

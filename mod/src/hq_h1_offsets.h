@@ -108,15 +108,24 @@
 //   encode FUN_180057e00 / decode FUN_180057d50 (type, {storage}, bits): action 0, action 1,
 //     15-bit marker, 32-bit number; an action is a fixed 328-bit field list (FUN_180054510 /
 //     FUN_180054790); the engine's bit streams grow on their own
-//   resender FUN_180055f60: once between two calls of the tick (DAT_182e3b45c), the three records
-//     sent longest ago (by +0x68), each in its own event, to the one client; before them
-//     FUN_1801d15b0(membership, MACHINE index) opens a packet and FUN_1801d1b90 sends it. The gate
-//     opens the packet for the channel M+0x120 = the LAST CREATED channel, which is the one client's
-//     with two players and nobody's in particular with more. A packet only takes an event at once
-//     when the open packet is for a channel the event's mask names; otherwise the event goes into
-//     the reliable queue (FUN_1801d03a0) and leaves with the next packet built for that channel
-//   tick FUN_180056770: copies the remote state into the remote action, pushes control records,
-//     sends the skins once (1 << (1 - own peer)), applies received skins to player 1 - is_client
+//   resender FUN_180055f60: once between two calls of the tick (DAT_182e3b45c; the tick runs once a
+//     FRAME - 225 a second on the test machine of 2026-12-24 while the host waited for a guest - so
+//     the guard, not a timer, is what limits it): up to three records sent longest ago (by +0x68),
+//     each in its own event, to the one client; before them FUN_1801d15b0(membership, MACHINE index)
+//     opens a packet and FUN_1801d1b90 sends it. The gate is asked ONCE per pass and answers in the
+//     low byte of its register only (mov al,1 / xor al,al; the rest is left over from its last call):
+//     0 - a closed gate (no connection, or 0x20 packets unconfirmed, when it sends an ack alone) -
+//     ends the pass and nothing goes out. The gate opens the packet for the channel M+0x120 = the
+//     LAST CREATED channel, which is the one client's with two players and nobody's in particular
+//     with more. A packet only takes an event at once when the open packet is for a channel the
+//     event's mask names; otherwise the event goes into the reliable queue (FUN_1801d03a0) and
+//     leaves with the next packet built for that channel
+//   RAW sender FUN_180056420 (a guest only): hands the gate 1 - the peer of the record M+0x30 (the
+//     local machine's), i.e. index 0 on a guest although its host is machine 1 in M+0x58 - the
+//     link to a guest's host is looked up through that index too
+//   tick FUN_180056770: clears the resender's guard, copies the remote state into the remote action,
+//     pushes control records, sends the skins once (1 << (1 - own peer)), applies received skins to
+//     player 1 - is_client
 //   engine send FUN_1801cfe60(channel = *(S+0x88), peer mask, event id, {storage, type}); a mask
 //     bit is a channel's +8, i.e. a peer index
 #define H1N_DISPATCH      0x0554B0

@@ -51,6 +51,20 @@ default, and the Halo 2 behaviour is that of v0.14 beta.
   guest's machine index and the packet mask its peer index (the same with two players).
   The self-test checks the retransmission order, the stamps, the gate counters, the log line and
   a fault raised inside the resender (caught, named, transport off for the session).
+- Build v0.14-h1.6: after the first clean two-player test (v0.14-h1.5, 2026-12-24: the transport
+  ran the whole session on both machines - the host sent 4816 records and took 55,000 inputs of
+  the guest, the guest decoded every record; no exception, no warning). Two defects found in the
+  logs of the attempts before it, when the second machine took more than fifteen seconds to load
+  the level. (1) The engine's gate answers in the LOW BYTE of its register; v0.14-h1.5 read the
+  whole register, so a closed gate (the send window full: 32 packets unconfirmed) looked open and
+  the resender went on "sending" - 2700 copies of the same two records went into the engine's
+  reliable queue in twelve seconds while nothing left. The stock resender stops at a closed gate;
+  so does the mod's now, and a record the pass could not send stays never sent. (2) The link line
+  of a guest said "unknown" all session: the mod looked the host's channel up by "the host
+  machine" of the membership, where the engine's own RAW sender hands the gate another index
+  (1 minus the peer in the local machine's record). The line now also says where a lookup that
+  cannot tell stopped. The self-test's mock gate leaves garbage above the byte as the engine's
+  does, and its world has the transport's tables; it fails with the whole-register read put back.
 - Build v0.14-h1.2: logging only, after the first two-player test. The membership of the engine
   session is now read through the pointer at session+0x30 (the first build read it inline and
   logged garbage), the members of MCC's session come from the engine session itself, and the
