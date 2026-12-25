@@ -60,20 +60,31 @@
                                         //    bit1 joined), peer index +8
 #define H1M_MACHINE_SIZE   0x118
 #define H1M_COUNT          0x50         // i32
-#define H1M_PEER_MACHINE   0x58         // i32[32]: machine index of a peer (-1 = none)
+#define H1M_PEER_MACHINE   0x58         // i32[32]: machine (record) index of a PEER, by the peer's index (-1 = none).
+                                        //   The host gives the peers their indices when they join (FUN_1801d33b0:
+                                        //   the first free slot, the host is 0), so a peer's record is not always
+                                        //   its own index: with two players it is, on a guest the host's record is 0
+                                        //   and its own is 1 whatever its peer is
 #define H1M_JOINER         0x138        // i32: machine being joined (-1)
 #define H1MCC_MEMBER_COUNT 0x128       // in S: i32 count of the member array at S+0x120
 
 // ---- the engine's channel to one machine, read-only (for the log; decoded 2026-12-23 from the
 // resender's gate FUN_1801d15b0 and the network update FUN_1803f2740). The machine records above are
-// the engine's channels; M+0x58[machine] is the index of a machine's channel there. The transport
+// the engine's channels; M+0x58[peer] is the index of a peer's channel there. The transport
 // T keeps the connections, and every connection one transport channel with a send window.
+// T's own "channels" (array at *T, 0x58 bytes each, count at T+8) are endpoints of one address: the
+// local machine opens one for its own address when the session starts (FUN_1801cd430 -> M+0x120), a
+// guest one for the host's (FUN_1801cd710). On the host every guest's connection lives in the host's
+// own channel (FUN_1801ce8f0 / FUN_1801d2e20 create it there), so the receive pump FUN_1801cde20, the
+// reliable flush FUN_1801d13f0 and the gate's one use of M+0x120 serve any number of guests as they are.
 #define H1M_CHANNELS       0x48         // -> the channel records (the same array as H1M_MACHINES)
-#define H1M_CHAN_OF        0x58         // i32[32]: channel index of a machine (-1 = none)
+#define H1M_CHAN_OF        0x58         // i32[32]: channel (record) index of a peer, by peer (-1 = none)
 #define H1M_TRANSPORT      0x118        // -> T
+#define H1M_CURRENT        0x120        // i32: T's channel the session works with (see above)
 #define H1C_CONN           0x4C         // in a channel record: i32 connection index in T
 #define H1T_TCHANNELS      0x10         // T: -> transport channel records of 0x118 bytes
 #define H1T_CONNS          0x20         // T: -> connection records of 0x38 bytes
+#define H1K_CHAN           0x08         // in a connection record: i32 index of its channel in T
 #define H1T_STREAMS        0x38         // T: -> stream records of 0xD0 bytes (count at T+0x40)
 #define H1K_FLAGS          0x00         // in a connection record: byte, bit 0 = valid
 #define H1K_STATE          0x04         // i32: 2 = established (the gate insists on it)
@@ -101,8 +112,10 @@
 // ---- the N-player transport (hq_h1_net.h, hq_h1_glue.h). What the stock functions are:
 //   dispatcher FUN_1800554b0(sink, arg2, event index, -, holder): host: a RAW input becomes "the
 //     remote's" state at sink+0x30 and prunes the record queue at sink+0x18; client: MSG_DET_INPUT
-//     goes into the in-order store. holder = {+0 storage, +8 type object}. arg2 is NOT the sender's
-//     machine index (the 2026-12-23 log: never 0..2) and the stock code never reads it
+//     goes into the in-order store. holder = {+0 storage, +8 type object}. The stock code never reads
+//     arg2; its low int is the +0x20 of the delivery record (FUN_1803e92e0), which FUN_1801cf2f0
+//     fills with the sender channel's +8 - the SENDER'S PEER (the log of 2026-12-24: 1 for every RAW
+//     input of the one guest; the 2026-12-23 note that it is never 0..2 was wrong)
 //   record build FUN_180ab14e0(blob+0xC): two wire-form actions from the blob's slots 0 and 1 ->
 //     FUN_1800571e0: a 0x6C record {number = DAT_181b7aa70++} into the queue at 0x01BA39E8
 //   encode FUN_180057e00 / decode FUN_180057d50 (type, {storage}, bits): action 0, action 1,
@@ -111,18 +124,20 @@
 //   resender FUN_180055f60: once between two calls of the tick (DAT_182e3b45c; the tick runs once a
 //     FRAME - 225 a second on the test machine of 2026-12-24 while the host waited for a guest - so
 //     the guard, not a timer, is what limits it): up to three records sent longest ago (by +0x68),
-//     each in its own event, to the one client; before them FUN_1801d15b0(membership, MACHINE index)
+//     each in its own event, to the one client; before them FUN_1801d15b0(membership, PEER index)
 //     opens a packet and FUN_1801d1b90 sends it. The gate is asked ONCE per pass and answers in the
 //     low byte of its register only (mov al,1 / xor al,al; the rest is left over from its last call):
 //     0 - a closed gate (no connection, or 0x20 packets unconfirmed, when it sends an ack alone) -
-//     ends the pass and nothing goes out. The gate opens the packet for the channel M+0x120 = the
-//     LAST CREATED channel, which is the one client's with two players and nobody's in particular
-//     with more. A packet only takes an event at once when the open packet is for a channel the
-//     event's mask names; otherwise the event goes into the reliable queue (FUN_1801d03a0) and
-//     leaves with the next packet built for that channel
+//     ends the pass and nothing goes out. The gate takes a PEER: the record M+0x58[peer], its
+//     connection and the connection's stream (v0.14-h1.6 and earlier handed it a record index, which
+//     is the same number with two players only). M+0x120 it uses for one field of its own channel,
+//     where on a host every guest's connection lives. A packet only takes an event at once when the
+//     open packet is for a channel the event's mask names; otherwise the event goes into the reliable
+//     queue (FUN_1801d03a0) and leaves with the next packet built for that channel
 //   RAW sender FUN_180056420 (a guest only): hands the gate 1 - the peer of the record M+0x30 (the
-//     local machine's), i.e. index 0 on a guest although its host is machine 1 in M+0x58 - the
-//     link to a guest's host is looked up through that index too
+//     local machine's), i.e. peer 0 = the host for the stock game's one guest, but -1 for a guest of
+//     peer 2 and -2 for peer 3 - the hook at the gate's entry puts 0 there. The link to a guest's
+//     host is peer 0 too
 //   tick FUN_180056770: clears the resender's guard, copies the remote state into the remote action,
 //     pushes control records, sends the skins once (1 << (1 - own peer)), applies received skins to
 //     player 1 - is_client
@@ -157,9 +172,18 @@
 #define H1N_FLOW_OK        0x02E3B468   // i32: the one client is less than 0x40 records behind (see OUT_BASE)
 #define H1N_FLUSHED        0x01B7AC4C   // i32: the resender stores -1 after every flush
 #define H1N_EVENT_TABLE    0x02ED9988   // -> table; event id of index e at +8 + e*0x10
-#define H1N_SEND_RET_RAW   0x0562BF   // where FUN_180056420 returns to after FUN_1801cfe60
-#define H1N_SEND_RET_SKINS 0x05671D   // ... the tick's skins send
+#define H1N_SEND_RET_RAW   0x05671D   // where FUN_180056420 (the RAW sender) returns to after FUN_1801cfe60
+#define H1N_SEND_RET_SKINS 0x056ECA   // ... the tick's skins send (in FUN_180056770's code)
+#define H1N_GATE_RET_RAW   0x0566E1   // where FUN_180056420 returns to after FUN_1801d15b0
 #define H1N_SKINS_DATA     0x01BE96E8   // 0xF bytes: the skins of MSG_SKINS_DATA (stock: the other player's)
+#define H1N_SESSION_FIX    0x04150F0   // FUN_1804150f0: the first call after FUN_180067ab0 stored the role as a
+                                      //   boolean (0 host, 1 client) and "2 players" (halo1+0x67ECD, +0x67FDD);
+                                      //   its only caller. The hook lets the stock branches run with the boolean
+                                      //   and changes the two values in front of it
+#define H1_USER_PLAYER     0x04        // in the table at H1_USER_GLOBALS (DAT_182ea2d90): player -> user, -1 = none
+                                      //   (FUN_180a997b8 reads it for players 0..3 every frame)
+#define H1_PLAYER_OF_USER  0xB8        //   ... and user -> player, -1 = none (FUN_1800683e0, FUN_180ad0720)
+#define H1M_REMOTE_JOINED  0x02        // bit 1 of a record's flags: the machine has joined (FUN_180055e70)
 
 // ---- code and data signatures: the first eight bytes at the address. Any mismatch means another
 // build: the Halo 1 code of the mod must then stay off. Code rows are the functions the N-player
@@ -202,12 +226,39 @@ static const H1Sig kH1Sigs[] = {
     {"queue erase",        0x058CA0, {0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83}},   // FUN_180058ca0
     {"send gate",          0x01D15B0, {0x48, 0x89, 0x5c, 0x24, 0x18, 0x48, 0x89, 0x6c}},   // FUN_1801d15b0
     {"flush",              0x01D1B90, {0x48, 0x8b, 0xc4, 0x56, 0x57, 0x41, 0x54, 0x41}},   // FUN_1801d1b90
+    {"session start",      0x04150F0, {0x40, 0x53, 0x48, 0x83, 0xec, 0x30, 0x48, 0xc7}},   // FUN_1804150f0
     {"raw type vtable",    0x1BA3A58, {0x18, 0xe8, 0x7e, 0x81, 0x01, 0x00, 0x00, 0x00}, 1},   // -> vtable 0x1817EE818
-    {"skins type vtable",  0x1BA3A68, {0x08, 0xea, 0x7e, 0x81, 0x01, 0x00, 0x00, 0x00}, 1},   // -> vtable 0x1817EEA08
-    {"raw send call",      0x0562BA, {0xe8, 0xa1, 0x9b, 0x17, 0x00, 0xff, 0xc5, 0x41}},   // call FUN_1801cfe60 in FUN_180056420
-    {"skins send call",    0x056718, {0xe8, 0x43, 0x97, 0x17, 0x00, 0x48, 0x8b, 0x05}},   // call FUN_1801cfe60 in FUN_180056770
+    {"skins type vtable",  0x1BA3A68, {0x08, 0xea, 0x7e, 0x81, 0x01, 0x00, 0x00, 0x00}, 1},   // -> vtable 0x1817eea08
 };
 #define H1_SIG_COUNT (sizeof(kH1Sigs) / sizeof(kH1Sigs[0]))
+
+// ---- the three calls the transport keys on (_ReturnAddress() inside a hook tells them apart): at
+// `call` lies `call rel32` to `target`, and `call + 5` is what the hook sees. Read off the callers
+// of FUN_1801cfe60 and FUN_1801d15b0 on 2026-12-24. v0.14-h1.3 .. h1.6 had two of them wrong: the
+// "RAW send" was the STOCK resender's send (1800562BA), the "skins send" the RAW sender's - with two
+// players both masks came out right by accident, but the host's skins never reached guests 2 and 3.
+struct H1Call {
+    uint32_t call, target;
+    const char* what;
+};
+static const H1Call kH1Calls[] = {
+    {H1N_SEND_RET_RAW - 5,     H1N_SEND, "the RAW sender's send"},
+    {H1N_SEND_RET_SKINS - 5,   H1N_SEND, "the tick's skins send"},
+    {H1N_GATE_RET_RAW - 5,     H1N_GATE, "the RAW sender's call of the gate"},
+};
+#define H1_CALL_COUNT (sizeof(kH1Calls) / sizeof(kH1Calls[0]))
+
+// The first row that is not such a call in the image loaded at `base` (NULL = every row is)
+static inline const H1Call* H1CallDiff(const uint8_t* base) {
+    for (size_t i = 0; i < H1_CALL_COUNT; ++i) {
+        const H1Call& c = kH1Calls[i];
+        if (base[c.call] != 0xE8) return &c;
+        int32_t rel;
+        memcpy(&rel, base + c.call + 1, 4);
+        if ((int64_t)c.call + 5 + rel != (int64_t)c.target) return &c;
+    }
+    return NULL;
+}
 
 // The eight bytes a row has to show in the image loaded at `base`
 static inline void H1SigExpected(const H1Sig& s, uint64_t base, uint8_t out[8]) {
@@ -225,7 +276,32 @@ static inline const H1Sig* H1SigDiff(const uint8_t* base) {
     return NULL;
 }
 
-// ---- the nine places the transport hooks. n = bytes replaced = what the trampoline copies again:
+// ---- MCC-Win64-Shipping.exe: Halo CE's share of the shell's three campaign checks (see kMccPatches
+// in hq_offsets.h: the byte they clear leaves "game <= 0?", so game 0 = Halo CE still takes the
+// 2-player path and only Halo 2 gets the 4-player one). The jump is 0x76 (jbe: unsigned, so it is
+// taken for 0); as 0x7C (jl) it is taken for a negative game id alone, which does not exist. Applied
+// by H1LobbyInstall once the Halo 1 transport is in - never before: three players in a Halo CE
+// campaign without it would hang at the first record. The signatures are the bytes with the game id
+// compare already patched (0x00 where kMccPatches had 0x01).
+struct H1MccPatch {
+    uint32_t rva;        // of the jump
+    uint8_t from, to;
+    const uint8_t* sig;  // from rva - at: this build, the compare patched
+    uint8_t n, at;
+    const char* what;
+};
+static const uint8_t kH1MccSigDialog[6] = {0x41, 0x83, 0xFF, 0x00, 0x76, 0x1F};
+static const uint8_t kH1MccSigStart[4] = {0x83, 0xFD, 0x00, 0x76};
+static const uint8_t kH1MccSigLobby[14] = {0x83, 0xBB, 0x04, 0x02, 0x00, 0x00, 0x00, 0x89, 0x83,
+                                           0x84, 0x25, 0x00, 0x00, 0x76};
+static const H1MccPatch kH1MccPatches[] = {
+    {0x4BAE17, 0x76, 0x7C, kH1MccSigDialog, sizeof(kH1MccSigDialog), 4, "mcc h1 lobby cap (dialog)"},
+    {0x4B27C2, 0x76, 0x7C, kH1MccSigStart, sizeof(kH1MccSigStart), 3, "mcc h1 lobby cap (start)"},
+    {0x513821, 0x76, 0x7C, kH1MccSigLobby, sizeof(kH1MccSigLobby), 13, "mcc h1 lobby cap (lobby)"},
+};
+#define H1_MCC_PATCH_COUNT (sizeof(kH1MccPatches) / sizeof(kH1MccPatches[0]))
+
+// ---- the eleven places the transport hooks. n = bytes replaced = what the trampoline copies again:
 // WHOLE INSTRUCTIONS ending where one ends, no RIP-relative operand (HqHookInstall checks it, the
 // self-test too). bytes = the eight the file has there (the hook compares the first n).
 // repl = replaced without calling the original: the merge call site, which the stub repeats itself.
@@ -236,7 +312,8 @@ struct H1nHook {
     bool repl;
     const char* what;
 };
-enum { H1NH_DISPATCH, H1NH_BUILD, H1NH_ENCODE, H1NH_DECODE, H1NH_POP, H1NH_TICK, H1NH_SEND, H1NH_RESEND, H1NH_MERGE };
+enum { H1NH_DISPATCH, H1NH_BUILD, H1NH_ENCODE, H1NH_DECODE, H1NH_POP, H1NH_TICK, H1NH_SEND, H1NH_RESEND, H1NH_MERGE,
+       H1NH_GATE, H1NH_SESSION };
 static const H1nHook kH1nHooks[] = {
     {H1N_DISPATCH, 11, {0x4c, 0x8b, 0xdc, 0x55, 0x48, 0x81, 0xec, 0xa0}, false, "h1 dispatcher"},
     {H1N_BUILD,     9, {0x40, 0x53, 0x48, 0x81, 0xec, 0x90, 0x00, 0x00}, false, "h1 record build"},
@@ -247,5 +324,7 @@ static const H1nHook kH1nHooks[] = {
     {H1N_SEND,      5, {0x48, 0x8b, 0xc4, 0x55, 0x57, 0x41, 0x55, 0x41}, false, "h1 engine send"},
     {H1N_RESEND,    6, {0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55}, false, "h1 resender"},
     {H1N_MERGE_CALL, 8, {0x48, 0x8d, 0x4e, 0x0c, 0xe8, 0x03, 0xb3, 0xe2}, true,  "h1 merge call"},
+    {H1N_GATE,      5, {0x48, 0x89, 0x5c, 0x24, 0x18, 0x48, 0x89, 0x6c}, false, "h1 send gate"},
+    {H1N_SESSION_FIX, 6, {0x40, 0x53, 0x48, 0x83, 0xec, 0x30, 0x48, 0xc7}, false, "h1 session start"},
 };
 #define H1N_HOOK_COUNT (sizeof(kH1nHooks) / sizeof(kH1nHooks[0]))

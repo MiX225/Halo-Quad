@@ -65,6 +65,30 @@ default, and the Halo 2 behaviour is that of v0.14 beta.
   (1 minus the peer in the local machine's record). The line now also says where a lookup that
   cannot tell stopped. The self-test's mock gate leaves garbage above the byte as the engine's
   does, and its world has the transport's tables; it fails with the whole-register read put back.
+- Build v0.14-h1.7: three players in the Halo CE campaign. The first build for it: nothing in it has
+  run in the game with three yet. The transport, confirmed with two players on 2026-12-24, is made
+  right for three and four. (1) The engine's gate, its table M+0x58 and the dispatcher's sender
+  argument all speak of PEERS - the host numbers them as machines join - not of the membership's
+  record indices; the two agree with two players only, and v0.14-h1.6 and before handed the gate the
+  record. On a host every guest's connection lives in the host's own transport channel, so the
+  stock receive pump and flush serve any number of guests as they are. (2) Two call addresses the
+  send wrapper keyed on had been swapped since v0.14-h1.3: with two players every mask came out
+  right by accident, but the host's skins never reached guests 2 and 3. The three calls are
+  checked as calls now (kH1Calls), at install and in the self-test. (3) The stock RAW sender asks
+  the gate for "1 minus own peer", which is not the host for guests 2 and 3: a hook at the gate's
+  entry hands it peer 0. The engine: right after the stock session setup (a hook at FUN_1804150f0)
+  the player count is the number of MCC's members (stock: 2) and the role is the local machine's
+  own peer (stock: a boolean). The engine gives the local user to the player whose index is the
+  role, so player p is peer p, as the record's action slots are; the stock code asks "host?",
+  "client?" or "networked?" everywhere else. The tick repeats it when a guest's own peer was not
+  known at that moment. On the host the peer the stock builder and merge look at (the clientID of
+  the last MCC member) is pointed at a guest that is in when it names nobody. MCC's shell: the
+  three campaign checks let Halo CE take the 4-player path (the jump after the patched game id
+  compare, jbe to jl), applied only once the Halo 1 transport is in; the kit's careerdb.xml has
+  Halo1 Campaign MaxPlayers="4". The log names the link by peer and prints the engine's
+  player/user table when it changes. The self-test plays every game in two layouts of the records
+  (record = peer, and as the engine does it) and fails with the record index put back, the old
+  boolean role, the untouched stock peer or a moved jump.
 - Build v0.14-h1.2: logging only, after the first two-player test. The membership of the engine
   session is now read through the pointer at session+0x30 (the first build read it inline and
   logged garbage), the members of MCC's session come from the engine session itself, and the

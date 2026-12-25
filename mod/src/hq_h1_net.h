@@ -97,7 +97,7 @@ struct Net {
     int32_t clock;                   // host: counts the resender's passes; stamps the records it sends
     // counters for the log (plain ints: the worker thread reads them)
     uint32_t stRaw[kPlayers], stSent[kPlayers], stEnc, stDec, stMerged, stSkins, stPruned;
-    uint32_t stSender[4];            // sender machine indices the dispatcher saw: 0, 1, 2, other
+    uint32_t stSender[4];            // sender peers the dispatcher saw: 0, 1, 2, other
     uint32_t stGateOk, stGateConn, stGateWin, stGateNo;   // host: the gate let a pass through; refused
                                                      //   because the connection is not up, its send
                                                      //   window is full, for another reason

@@ -34,7 +34,8 @@
 //                       two players and one event list (see hq_sync.h): with a third player every
 //                       update was refused by the guests. 0 = the engine's own behaviour.
 //   mcc_campaign_cap=1  MCC's shell (MCC-Win64-Shipping.exe) lets the Halo 2 campaign start with up
-//                       to 4 players; stock it allows 2, without asking careerdb.xml (three bytes)
+//                       to 4 players; stock it allows 2, without asking careerdb.xml (three bytes).
+//                       The Halo CE campaign gets the same once the Halo 1 transport is in (h1_net4)
 //   mcc_log=1           log the shell's message boxes and launch errors (two inline hooks)
 //   h1_log=0            EXPERIMENT (branch h1-experimental): the state of Halo 1's coop glue in the
 //                       log (read-only)
@@ -77,7 +78,8 @@ static int g_optFakeNetwork = 0;   // 1 = the extra local players stay on in a n
 static int g_optNetLog = 1;        // halo2 network traffic counters in the log
 static int g_optIfaceLog = 1;      // halo2 <-> MCC interface calls in the log (needs h2_netlog)
 static int g_optOneLink = 0;       // halo2 joiner refuses a second link to a machine it is linked to (test)
-static int g_optMccCap = 1;        // MCC's shell lets the Halo 2 campaign start with up to 4 players (stock: 2)
+static int g_optMccCap = 1;        // MCC's shell lets the Halo 2 campaign start with up to 4 players (stock: 2);
+                                  //   with h1_net4=1 the Halo CE campaign too
 static int g_optMccLog = 1;        // log MCC's message boxes and launch errors
 static int g_optBigSync = 1;       // halo2: a synchronous message too big for one datagram goes in fragments, not lost
 static int g_optSyncBlocks = 1;    // halo2: players 3..4 and the events of a tick reach every guest (hq_sync.h)
@@ -1668,6 +1670,34 @@ static void MccInstall() {
     }
 }
 
+// The same three checks for Halo CE (kH1MccPatches), once the Halo 1 N-player transport is in: the
+// shell was patched at its load, before halo1.dll could be checked. With the transport not in, a
+// third player would be let into a campaign the stock glue cannot carry
+static void H1LobbyInstall() {
+    int n = 0;
+    for (const H1MccPatch& p : kH1MccPatches) {
+        uint8_t have[16];
+        if (!Rd(g_mccBase + p.rva - p.at, have, p.n)) {
+            Log("patch %-28s FAILED: cannot read mcc+%x", p.what, p.rva);
+            continue;
+        }
+        const bool stock = memcmp(have, p.sig, p.n) == 0;
+        const bool ours = have[p.at] == p.to && memcmp(have, p.sig, p.at) == 0 &&
+                          memcmp(have + p.at + 1, p.sig + p.at + 1, p.n - p.at - 1) == 0;
+        if (ours) {
+            Log("patch %-28s already applied", p.what);
+            ++n;
+        } else if (stock) {
+            n += WrByte((uint8_t*)g_mccBase + p.rva, p.from, p.to, p.what) ? 1 : 0;
+        } else {
+            Log("patch %-28s SKIPPED: unexpected code bytes at mcc+%x (mcc_campaign_cap off, or another build)",
+                p.what, p.rva);
+        }
+    }
+    Log("mcc: campaign start cap of the shell for Halo CE: %d of %d places open for 4 players", n,
+        (int)H1_MCC_PATCH_COUNT);
+}
+
 // ---- interface log -------------------------------------------------------------------------
 //
 // The engine and MCC's shell talk through interface objects. The slots of kH2VtSlots
@@ -2339,7 +2369,10 @@ static void OnLoaded(Engine& e) {
     IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)((uint8_t*)e.base + dos->e_lfanew);
     Log("%s loaded: base %p, size %#x, timestamp %#x", e.name, e.base, nt->OptionalHeader.SizeOfImage,
         nt->FileHeader.TimeDateStamp);
-    if (!e.patchH2) H1InstallNet((uint8_t*)e.base);
+    if (!e.patchH2) {
+        H1InstallNet((uint8_t*)e.base);
+        if (g_h1n.installed && g_optMccCap) H1LobbyInstall();
+    }
     if (e.patchH2 && g_optH2Patch) {
         WrByte((uint8_t*)e.base + H2_PLAYER_COUNT_IMM, H2_OLD_PLAYER_COUNT[0], H2_NEW_PLAYER_COUNT[0],
                "h2 player count 2 -> 4");
@@ -2549,7 +2582,7 @@ static BOOL CALLBACK StartOnce(PINIT_ONCE, PVOID, PVOID*) {
     GetModuleFileNameW((HMODULE)&__ImageBase, self, MAX_PATH);
     g_mccBase = (const uint8_t*)GetModuleHandleW(L"MCC-Win64-Shipping.exe");
     g_mccEnd = g_mccBase ? g_mccBase + ImageSize(g_mccBase) : NULL;
-    Log("---- HaloQuad v0.14-h1.6 start (experimental Halo 1 branch): %ws (h2_patch=%d poll_ms=%d h2_fake_players=%d h2_fake_mode=%d "
+    Log("---- HaloQuad v0.14-h1.7 start (experimental Halo 1 branch): %ws (h2_patch=%d poll_ms=%d h2_fake_players=%d h2_fake_mode=%d "
         "h2_fake_network=%d h2_quit_to_mcc=%d h2_netlog=%d h2_ifacelog=%d h2_one_link=%d h2_big_sync=%d "
         "h2_sync_blocks=%d mcc_campaign_cap=%d mcc_log=%d h1_log=%d h1_net4=%d)", self,
         g_optH2Patch, g_optPollMs, g_optFakePlayers, g_optFakeMode, g_optFakeNetwork, g_optQuitToMcc, g_optNetLog,

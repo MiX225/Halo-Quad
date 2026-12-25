@@ -123,6 +123,8 @@ static struct {
     uint8_t* inQueue; int inCount;        // guest: records ready for the simulation
     uint8_t seenRaw[hq_h1::kRawSize];     // what the stock RAW branch was handed
     int sentCount, built, dispatched, pops, ticks, flushes, gates, gateOpen, lastGate, badToken, tickFlag;
+    int gatePeers[64];                     // every peer the mock gate was asked for, in order
+    int fixCalls;                         // the stock FUN_1804150f0 ran
 } g_m;
 
 static void MockErase(void* queue, int32_t index, int32_t n) {     // FUN_180058ca0(queue, index, n)
@@ -220,10 +222,12 @@ static uint8_t MockResend() { return 0; }
 // last inner call did; the mock does the same on purpose. v0.14-h1.5 read the whole register, so a
 // closed gate (0x...00) looked open
 static int64_t MockGate(void*, int32_t peer) {
+    if (g_m.gates < 64) g_m.gatePeers[g_m.gates] = peer;
     ++g_m.gates;
     g_m.lastGate = peer;
     return 0x1234567800ll | (g_m.gateOpen ? 1 : 0);
 }
+static void MockSessionFix(void*) { ++g_m.fixCalls; }              // FUN_1804150f0
 static void MockFlush(void*) { ++g_m.flushes; }
 static void MockBitsWrite(void* bits, uint32_t value, uint32_t count) { ((H1TBits*)bits)->Put(value, BitsOf(count)); }
 static void MockBitsRead(void* bits, uint32_t* out, uint32_t count) { *out = ((H1TBits*)bits)->Get(BitsOf(count)); }
@@ -247,15 +251,27 @@ typedef int64_t (*FnH1Pop)(void*);
 typedef int64_t (*FnH1Tick)();
 typedef uint8_t (*FnH1Resend)();
 
-static uint8_t g_wS[0x100], g_wM[0x200], g_wMachines[4 * H1M_MACHINE_SIZE], g_wEvents[0x80];
+static uint8_t g_wS[0x100], g_wM[0x200], g_wMachines[5 * H1M_MACHINE_SIZE], g_wEvents[0x80];
 // the transport under the membership: its tables, one record per machine
-static uint8_t g_wT[0x80], g_wTCh[4 * H1M_MACHINE_SIZE], g_wConn[4 * 0x38], g_wStream[4 * 0xD0];
+static uint8_t g_wT[0x80], g_wTCh[5 * H1M_MACHINE_SIZE], g_wConn[5 * 0x38], g_wStream[5 * 0xD0];
+// The record of every peer in the membership. The engine numbers PEERS as they join (the host is 0)
+// and keeps a record for each in M+0x58[peer]; the record's own index is something else: a guest's
+// membership has the host's record first and its own in the next free slot whatever its peer is
+// (FUN_1803f2480, then FUN_1801ce5b0), and on the host a guest that came back takes a free record.
+// v0.14-h1.6 and before handed the gate the record where it wants the peer - the same number with
+// two players only. Layout 0 (the stock two-player shape): record = peer. Layout 1: as the engine.
+static int g_wMap[4];
+static void H1Layout(int layout, int machines) {
+    for (int p = 0; p < 4; ++p) g_wMap[p] = layout == 0 ? p : p == 0 ? 0 : p == 1 ? machines : p - 1;
+}
 static uint8_t g_wQueue[64 * hq_h1::kRecord], g_wIn[8 * hq_h1::kRecord];
 static uint8_t* g_wImg;
 static hq_h1::Raw g_wRaw[4];              // the guests' RAW inputs, as their machines would send them
 
-// A game of `machines` players seen by `role` (0 = host): machine indices follow peer indices
+// A game of `machines` players seen by `role` (0 = host); the peers sit in the records g_wMap says
 static void H1World(int role, int machines) {
+    int records = 0;
+    for (int p = 0; p < machines; ++p) records = g_wMap[p] + 1 > records ? g_wMap[p] + 1 : records;
     uint8_t* img = g_wImg;
     memset(g_wS, 0, sizeof(g_wS));
     memset(g_wM, 0, sizeof(g_wM));
@@ -270,16 +286,17 @@ static void H1World(int role, int machines) {
     g_m.gateOpen = 1;
     *(void**)(img + H1_SESSION) = g_wS;
     *(void**)(g_wS + 0x30) = g_wM;
-    *(int32_t*)(g_wM + H1M_LOCAL) = role;
+    *(int32_t*)(g_wM + H1M_LOCAL) = g_wMap[role];
     *(int32_t*)(g_wM + H1M_HOST) = 0;
     *(void**)(g_wM + H1M_MACHINES) = g_wMachines;
-    *(int32_t*)(g_wM + H1M_COUNT) = machines;
-    for (int m = 0; m < machines; ++m) {
+    *(int32_t*)(g_wM + H1M_COUNT) = records;
+    for (int p = 0; p < machines; ++p) {
+        const int m = g_wMap[p];
         *(uint32_t*)(g_wMachines + m * H1M_MACHINE_SIZE) = 3;        // valid and joined
-        *(int32_t*)(g_wMachines + m * H1M_MACHINE_SIZE + 8) = m;     // its peer
+        *(int32_t*)(g_wMachines + m * H1M_MACHINE_SIZE + 8) = p;     // its peer
     }
-    // the engine's channel to machine m is record m, on connection m and transport channel m; the
-    // window (packets unconfirmed) is 2 for machine 0 and 3 for the others
+    // the engine's channel to peer p is its record, on connection and transport channel of the same
+    // index; the window (packets unconfirmed) is 2 + the record index
     memset(g_wT, 0, sizeof(g_wT));
     memset(g_wTCh, 0, sizeof(g_wTCh));
     memset(g_wConn, 0, sizeof(g_wConn));
@@ -288,9 +305,10 @@ static void H1World(int role, int machines) {
     *(void**)(g_wT + H1T_TCHANNELS) = g_wTCh;
     *(void**)(g_wT + H1T_CONNS) = g_wConn;
     *(void**)(g_wT + H1T_STREAMS) = g_wStream;
-    *(int32_t*)(g_wT + 0x40) = 4;
-    for (int m = 0; m < machines; ++m) {
-        *(int32_t*)(g_wM + H1M_CHAN_OF + m * 4) = m;
+    *(int32_t*)(g_wT + 0x40) = 5;
+    for (int p = 0; p < machines; ++p) {
+        const int m = g_wMap[p];
+        *(int32_t*)(g_wM + H1M_CHAN_OF + p * 4) = m;
         *(int32_t*)(g_wMachines + m * H1M_MACHINE_SIZE + H1C_CONN) = m;
         *(uint8_t*)(g_wConn + m * 0x38 + H1K_FLAGS) = 1;
         *(int32_t*)(g_wConn + m * 0x38 + H1K_STATE) = 2;
@@ -301,6 +319,9 @@ static void H1World(int role, int machines) {
     }
     *(int32_t*)(img + H1_IS_CLIENT) = role;
     *(int16_t*)(img + H1_PLAYER_COUNT) = (int16_t)machines;
+    *(int32_t*)(g_wS + H1MCC_MEMBER_COUNT) = machines;                // MCC's members: one per player
+    *(int32_t*)(img + H1_REMOTE_PEER) = role == 0 ? machines - 1 : 0; // stock: the last member's id / the host
+    *(void**)(img + H1_USER_GLOBALS) = NULL;                          // the engine table: set by the test that reads it
     *(int32_t*)(img + H1_EV_RAW) = 1;
     *(int32_t*)(img + H1_EV_DET) = 2;
     *(int32_t*)(img + H1_EV_SKINS) = 3;
@@ -390,6 +411,26 @@ static int TestH1Glue(const wchar_t* path) {
         printf("FAIL signature check: \"%s\" differs in the relocated image\n", diff->what);
         ++fails;
     }
+    // 1b. the calls the send wrapper and the gate hook are told apart by: where the constants say,
+    //     and a changed byte is seen (v0.14-h1.6 keyed on the wrong three without anyone noticing)
+    const H1Call* call = H1CallDiff(img);
+    if (call) {
+        printf("FAIL call check: \"%s\" is not a call to halo1+%x at halo1+%x\n", call->what, (unsigned)call->target,
+               (unsigned)call->call);
+        ++fails;
+    }
+    for (size_t i = 0; i < H1_CALL_COUNT; ++i) {
+        uint8_t* const at = img + kH1Calls[i].call + 4;
+        const uint8_t saved = *at;
+        *at = (uint8_t)(saved ^ 0x40);
+        const H1Call* seen = H1CallDiff(img);
+        *at = saved;
+        if (seen != &kH1Calls[i]) {
+            printf("FAIL call check: \"%s\" with a changed byte is %s\n", kH1Calls[i].what,
+                   seen ? "reported as another row" : "not reported");
+            ++fails;
+        }
+    }
     if (base != 0x180000000ull) {
         int moved = 0;
         for (size_t i = 0; i < H1_SIG_COUNT; ++i) {
@@ -414,7 +455,7 @@ static int TestH1Glue(const wchar_t* path) {
         }
     }
 
-    // 2. the installer, for real: every signature row, the three type objects, nine hooks
+    // 2. the installer, for real: every signature row, the three type objects, eleven hooks
     void (*savedHookLog)(const char*, ...) = HqHookLog;
     HqHookLog = Log;
     g_h1LogCount = 0;
@@ -463,6 +504,7 @@ static int TestH1Glue(const wchar_t* path) {
     g_h1n.gate = (uint8_t (*)(void*, int32_t))MockGate;
     g_h1n.flush = MockFlush;
     g_h1n.erase = MockErase;
+    g_h1n.sessionFix = MockSessionFix;
     // the record type's storage comes from the mock (the engine's allocator is not running)
     void** recVtable = *(void***)(img + H1N_TYPE_REC);
     recVtable[0] = (void*)MockCreate;
@@ -480,340 +522,506 @@ static int TestH1Glue(const wchar_t* path) {
     const int kFirst = 1000;                                        // the first record the host builds
     const int kOld = 11;                                            // unacknowledged records already in the queue
 
-    for (int machines = 2; machines <= 4; ++machines) {
-        // ---- the host gets every guest's input, builds records, sends them
-        H1World(0, machines);
-        tick();
-        if (!g_h1n.net.active || g_h1n.net.role != 0 || g_h1n.net.guests != (uint8_t)((1 << machines) - 2) ||
-            g_h1n.peerCount != machines - 1) {
-            printf("  FAIL %d players, host start: active %d, role %d, guests %x, peers %d\n", machines, g_h1n.net.active,
-                   g_h1n.net.role, (unsigned)g_h1n.net.guests, g_h1n.peerCount);
-            ++fails;
-        }
-        // kOld records without an acknowledgement; the guests acknowledge different numbers and the
-        // smallest one counts, so the queue keeps what the slowest guest may still ask for
-        for (int i = 0; i < kOld; ++i) {
-            memset(g_wQueue + (size_t)i * hq_h1::kRecord, 0, hq_h1::kRecord);
-            *(int32_t*)(g_wQueue + (size_t)i * hq_h1::kRecord + 0x64) = kFirst - kOld + i;
-        }
-        *queued = kOld;
-        *(int32_t*)H1nAt(H1_DET_FRAME) = kFirst;
-        *(int32_t*)H1nAt(H1_DET_SEQ) = kFirst;
-        *(int32_t*)H1nAt(H1N_OUT_BASE) = kFirst - 10;
-        // guest 2 pauses, guest 3 has not started; the acknowledgements differ (the smallest counts).
-        // The inputs arrive from the last guest to the first, so the pruning of guests 2 and 3 is seen
-        for (int p = machines - 1; p >= 1; --p) {
-            H1CraftRaw(g_wRaw[p], p, p == 2, p != 3, kFirst - 4 * p);
-            holder[0] = &g_wRaw[p];
-            holder[1] = img + H1N_TYPE_RAW;
-            // the engine passes an int: whatever is in the upper half must not matter
-            dispatch(sink, p | (p == 1 ? 0x5A5A000000000000ll : 0), 1, 0, holder);
-            if (!g_h1n.net.have[p] || g_h1n.net.stRaw[p] != 1 || memcmp(g_h1n.net.raw[p], &g_wRaw[p], hq_h1::kRawSize) != 0) {
-                printf("  FAIL %d players: the RAW input of guest %d is not kept\n", machines, p);
+    for (int layout = 0; layout < 2; ++layout) {
+        for (int machines = 2; machines <= 4; ++machines) {
+            H1Layout(layout, machines);
+            // ---- the host gets every guest's input, builds records, sends them
+            H1World(0, machines);
+            tick();
+            if (!g_h1n.net.active || g_h1n.net.role != 0 || g_h1n.net.guests != (uint8_t)((1 << machines) - 2) ||
+                g_h1n.peerCount != machines - 1) {
+                printf("  FAIL %d players, host start: active %d, role %d, guests %x, peers %d\n", machines, g_h1n.net.active,
+                       g_h1n.net.role, (unsigned)g_h1n.net.guests, g_h1n.peerCount);
                 ++fails;
             }
-        }
-        // the queue keeps what the slowest guest may still ask for: two players - the stock branch
-        // prunes with guest 1's 996 (989..996 go); three - the mod prunes with guest 2's 992 (four
-        // go); four - guest 3 has 988 and nothing goes
-        const uint8_t wantPause = machines > 2 ? 1 : 0, wantStarted = machines > 3 ? 0 : 1;
-        const int wantQueued = kFirst - (machines == 2 ? 997 : machines == 3 ? 993 : 989);
-        const uint32_t wantPruned = machines == 3 ? 4 : 0;
-        if (g_m.dispatched != 1 || sink[0x68] != wantPause || sink[0x69] != wantStarted || *queued != wantQueued ||
-            g_h1n.net.stPruned != wantPruned) {
-            printf("  FAIL %d players, combined state: stock branch ran %d times, pause %u, started %u, %d records left,"
-                   " %u pruned (want 1, %u, %u, %d, %u)\n", machines, g_m.dispatched, sink[0x68], sink[0x69], *queued,
-                   g_h1n.net.stPruned, (unsigned)wantPause, (unsigned)wantStarted, wantQueued, wantPruned);
-            ++fails;
-        }
-        const int first = kFirst - wantQueued;                        // the oldest record still queued
-        const hq_h1::Raw* seen = (const hq_h1::Raw*)g_m.seenRaw;     // what the stock branch of guest 1 got
-        if (seen->ack != kFirst - 4 * (machines - 1) || seen->mask != 0 || seen->seq != 102 ||
-            memcmp(seen->action, g_wRaw[1].action, hq_h1::kAction) != 0 || seen->pause != 0 || seen->started != 1) {
-            printf("  FAIL %d players: the stock branch got ack %d, mask %llx, seq %d, pause %u, started %u (want %d, 0,"
-                   " 102, 0, 1)\n", machines, seen->ack, (unsigned long long)seen->mask, seen->seq, (unsigned)seen->pause,
-                   (unsigned)seen->started, kFirst - 4 * (machines - 1));
-            ++fails;
-        }
-        if (g_h1n.net.stSender[1] != 1 || g_h1n.net.stSender[2] != (machines > 2 ? 1u : 0u) ||
-            g_h1n.net.stSender[3] != (machines > 3 ? 1u : 0u) || g_h1n.net.stSender[0] != 0) {
-            printf("  FAIL %d players: sender counters %u %u %u %u\n", machines, g_h1n.net.stSender[0],
-                   g_h1n.net.stSender[1], g_h1n.net.stSender[2], g_h1n.net.stSender[3]);
-            ++fails;
-        }
-        // three simulation steps: the blob holds the host's action in slot 0; the stock merge would
-        // have put guest 1's action into slot 1 and set mask bits 0 and 1
-        uint8_t blob[0xC + 4 * hq_h1::kAction];
-        memset(blob, 0, sizeof(blob));
-        for (int i = 0; i < hq_h1::kAction; ++i) blob[0xC + i] = (uint8_t)(0xA0 + i);
-        for (int step = 0; step < 3; ++step) {
+            const int32_t sinkBefore = *(const int32_t*)(sink + 0x60);      // what the stock branch last took
+            // kOld records without an acknowledgement; the guests acknowledge different numbers and the
+            // smallest one counts, so the queue keeps what the slowest guest may still ask for
+            for (int i = 0; i < kOld; ++i) {
+                memset(g_wQueue + (size_t)i * hq_h1::kRecord, 0, hq_h1::kRecord);
+                *(int32_t*)(g_wQueue + (size_t)i * hq_h1::kRecord + 0x64) = kFirst - kOld + i;
+            }
+            *queued = kOld;
+            *(int32_t*)H1nAt(H1_DET_FRAME) = kFirst;
+            *(int32_t*)H1nAt(H1_DET_SEQ) = kFirst;
+            *(int32_t*)H1nAt(H1N_OUT_BASE) = kFirst - 10;
+            // guest 2 pauses, guest 3 has not started; the acknowledgements differ (the smallest counts).
+            // The inputs arrive from the last guest to the first, so the pruning of guests 2 and 3 is seen
+            for (int p = machines - 1; p >= 1; --p) {
+                H1CraftRaw(g_wRaw[p], p, p == 2, p != 3, kFirst - 4 * p);
+                holder[0] = &g_wRaw[p];
+                holder[1] = img + H1N_TYPE_RAW;
+                // the engine passes an int: whatever is in the upper half must not matter
+                dispatch(sink, p | (p == 1 ? 0x5A5A000000000000ll : 0), 1, 0, holder);
+                if (!g_h1n.net.have[p] || g_h1n.net.stRaw[p] != 1 || memcmp(g_h1n.net.raw[p], &g_wRaw[p], hq_h1::kRawSize) != 0) {
+                    printf("  FAIL %d players: the RAW input of guest %d is not kept\n", machines, p);
+                    ++fails;
+                }
+            }
+            // the queue keeps what the slowest guest may still ask for: two players - the stock branch
+            // prunes with guest 1's 996 (989..996 go); three - the mod prunes with guest 2's 992 (four
+            // go); four - guest 3 has 988 and nothing goes
+            const uint8_t wantPause = machines > 2 ? 1 : 0, wantStarted = machines > 3 ? 0 : 1;
+            const int wantQueued = kFirst - (machines == 2 ? 997 : machines == 3 ? 993 : 989);
+            const uint32_t wantPruned = machines == 3 ? 4 : 0;
+            if (g_m.dispatched != 1 || sink[0x68] != wantPause || sink[0x69] != wantStarted || *queued != wantQueued ||
+                g_h1n.net.stPruned != wantPruned) {
+                printf("  FAIL %d players, combined state: stock branch ran %d times, pause %u, started %u, %d records left,"
+                       " %u pruned (want 1, %u, %u, %d, %u)\n", machines, g_m.dispatched, sink[0x68], sink[0x69], *queued,
+                       g_h1n.net.stPruned, (unsigned)wantPause, (unsigned)wantStarted, wantQueued, wantPruned);
+                ++fails;
+            }
+            const int first = kFirst - wantQueued;                        // the oldest record still queued
+                const hq_h1::Raw* seen = (const hq_h1::Raw*)g_m.seenRaw;     // what the stock branch of guest 1 got
+                // its number: above the guest's own (101) and above what the branch kept from the worlds before
+                // (the glue's static at sink+0x60 outlives a session; the mod's counter starts anew with each)
+                const int32_t wantSeq = (sinkBefore > 101 ? sinkBefore : 101) + 1;
+                if (seen->ack != kFirst - 4 * (machines - 1) || seen->mask != 0 || seen->seq != wantSeq ||
+                    memcmp(seen->action, g_wRaw[1].action, hq_h1::kAction) != 0 || seen->pause != 0 || seen->started != 1) {
+                    printf("  FAIL %d players: the stock branch got ack %d, mask %llx, seq %d, pause %u, started %u (want %d, 0,"
+                           " %d, 0, 1)\n", machines, seen->ack, (unsigned long long)seen->mask, seen->seq, (unsigned)seen->pause,
+                           (unsigned)seen->started, kFirst - 4 * (machines - 1), wantSeq);
+                    ++fails;
+                }
+            if (g_h1n.net.stSender[1] != 1 || g_h1n.net.stSender[2] != (machines > 2 ? 1u : 0u) ||
+                g_h1n.net.stSender[3] != (machines > 3 ? 1u : 0u) || g_h1n.net.stSender[0] != 0) {
+                printf("  FAIL %d players: sender counters %u %u %u %u\n", machines, g_h1n.net.stSender[0],
+                       g_h1n.net.stSender[1], g_h1n.net.stSender[2], g_h1n.net.stSender[3]);
+                ++fails;
+            }
+            // three simulation steps: the blob holds the host's action in slot 0; the stock merge would
+            // have put guest 1's action into slot 1 and set mask bits 0 and 1
+            uint8_t blob[0xC + 4 * hq_h1::kAction];
+            memset(blob, 0, sizeof(blob));
+            for (int i = 0; i < hq_h1::kAction; ++i) blob[0xC + i] = (uint8_t)(0xA0 + i);
+            for (int step = 0; step < 3; ++step) {
+                tick();
+                *(uint32_t*)(blob + 8) = 3;
+                build(blob + 0xC);
+            }
+            if (g_m.built != 3 || *queued != kOld + 3 - (kOld - wantQueued) || *(int32_t*)H1nAt(H1_DET_FRAME) != kFirst + 3) {
+                printf("  FAIL %d players: built %d, queued %d, next number %d (want 3, %d, %d)\n", machines, g_m.built, *queued,
+                       *(int32_t*)H1nAt(H1_DET_FRAME), wantQueued + 3, kFirst + 3);
+                ++fails;
+            }
+            const uint8_t wantMask = (uint8_t)((1 << machines) - 1);
+            uint8_t wantSlot[hq_h1::kAction];
+            memset(wantSlot, 0, sizeof(wantSlot));
+            hq_h1::SlotFrom(wantSlot, g_wRaw[1].action);
+            if (*(uint8_t*)(blob + 8) != wantMask || memcmp(blob + 0xC + hq_h1::kAction, wantSlot, hq_h1::kAction) != 0 ||
+                (machines > 2 && memcmp(blob + 0xC + 2 * hq_h1::kAction, g_wRaw[2].action, 0x18) != 0)) {
+                printf("  FAIL %d players: the blob after the build: mask %x (want %x), slot 1 %s\n", machines,
+                       (unsigned)*(uint8_t*)(blob + 8), (unsigned)wantMask,
+                       memcmp(blob + 0xC + hq_h1::kAction, wantSlot, hq_h1::kAction) == 0 ? "ok" : "wrong");
+                ++fails;
+            }
+            // one pass more without a new record: up to three of the oldest records again
             tick();
-            *(uint32_t*)(blob + 8) = 3;
-            build(blob + 0xC);
-        }
-        if (g_m.built != 3 || *queued != kOld + 3 - (kOld - wantQueued) || *(int32_t*)H1nAt(H1_DET_FRAME) != kFirst + 3) {
-            printf("  FAIL %d players: built %d, queued %d, next number %d (want 3, %d, %d)\n", machines, g_m.built, *queued,
-                   *(int32_t*)H1nAt(H1_DET_FRAME), wantQueued + 3, kFirst + 3);
-            ++fails;
-        }
-        const uint8_t wantMask = (uint8_t)((1 << machines) - 1);
-        uint8_t wantSlot[hq_h1::kAction];
-        memset(wantSlot, 0, sizeof(wantSlot));
-        hq_h1::SlotFrom(wantSlot, g_wRaw[1].action);
-        if (*(uint8_t*)(blob + 8) != wantMask || memcmp(blob + 0xC + hq_h1::kAction, wantSlot, hq_h1::kAction) != 0 ||
-            (machines > 2 && memcmp(blob + 0xC + 2 * hq_h1::kAction, g_wRaw[2].action, 0x18) != 0)) {
-            printf("  FAIL %d players: the blob after the build: mask %x (want %x), slot 1 %s\n", machines,
-                   (unsigned)*(uint8_t*)(blob + 8), (unsigned)wantMask,
-                   memcmp(blob + 0xC + hq_h1::kAction, wantSlot, hq_h1::kAction) == 0 ? "ok" : "wrong");
-            ++fails;
-        }
-        // one pass more without a new record: up to three of the oldest records again
-        tick();
-        resend();
-        const int guests = machines - 1;
-        if (g_m.sentCount != 12 * guests || g_m.flushes != 4 * guests || *(int32_t*)H1nAt(H1N_FLUSHED) != -1 ||
-            *(int32_t*)H1nAt(H1N_FLOW_OK) != 1 || *(uint8_t*)H1nAt(H1N_FLOW_FLAG) != 1 || g_m.gates != 4 * guests ||
-            g_m.lastGate != guests) {
-            printf("  FAIL %d players, resender: sent %d, flushes %d, gates %d (last %d), flushed flag %d, flow ok %d,"
-                   " guard %u\n", machines, g_m.sentCount, g_m.flushes, g_m.gates, g_m.lastGate,
-                   *(int32_t*)H1nAt(H1N_FLUSHED), *(int32_t*)H1nAt(H1N_FLOW_OK), (unsigned)*(uint8_t*)H1nAt(H1N_FLOW_FLAG));
-            ++fails;
-        }
-        const int hostSent = g_m.sentCount;
-        // every record the passes sent carries the resender's stamp in the stock field (+0x68): the
-        // 12 sends went to as many different records as there are (never-sent ones first)
-        int stamped = 0;
-        for (int i = 0; i < *queued; ++i)
-            stamped += *(int32_t*)(g_wQueue + (size_t)i * hq_h1::kRecord + hq_h1::kRecordSent) != 0;
-        if (g_h1n.net.stGateOk != (uint32_t)(4 * guests) || g_h1n.net.stGateConn || g_h1n.net.stGateWin ||
-            g_h1n.net.stGateNo || stamped != *queued) {
-            printf("  FAIL %d players, resender: gates ok %u (refused %u/%u/%u), %d of %d records stamped\n", machines,
-                   g_h1n.net.stGateOk, g_h1n.net.stGateConn, g_h1n.net.stGateWin, g_h1n.net.stGateNo, stamped, *queued);
-            ++fails;
-        }
-        // a closed gate ends the guest's pass: nothing is sent and nothing flushed, and the records the
-        // plan had as never sent stay so. The engine's gate answers in the low byte only (0x...00 when
-        // closed); v0.14-h1.5 read the whole register and sent on - in the test of 2026-12-24 that put
-        // 2700 copies of two records into the engine's queue while a guest was still loading
-        {
-            const int sentBefore = g_m.sentCount, flushesBefore = g_m.flushes;
-            int32_t nextBefore[hq_h1::kPlayers];
-            memcpy(nextBefore, g_h1n.net.nextSend, sizeof(nextBefore));
-            const uint32_t okBefore = g_h1n.net.stGateOk, winBefore = g_h1n.net.stGateWin;
-            g_m.gateOpen = 0;
-            for (int p = 1; p < machines; ++p)
-                *(uint8_t*)(g_wTCh + p * H1M_MACHINE_SIZE + H1X_ACKED) = (uint8_t)(12 + p - 0x20);   // window full
-            *(uint8_t*)H1nAt(H1N_FLOW_FLAG) = 0;
             resend();
-            g_m.gateOpen = 1;
-            for (int p = 1; p < machines; ++p) *(uint8_t*)(g_wTCh + p * H1M_MACHINE_SIZE + H1X_ACKED) = 10;
-            if (g_m.sentCount != sentBefore || g_m.flushes != flushesBefore || g_h1n.net.stGateOk != okBefore ||
-                g_h1n.net.stGateWin != winBefore + (uint32_t)guests || g_h1n.net.stGateConn || g_h1n.net.stGateNo ||
-                memcmp(nextBefore, g_h1n.net.nextSend, sizeof(nextBefore)) != 0) {
-                printf("  FAIL %d players: a closed gate: sent %d more, flushed %d more, gates ok +%u, refused window +%u,"
-                       " connection %u, other %u, next %d/%d/%d (want 0, 0, 0, %d, 0, 0, %d/%d/%d)\n", machines,
-                       g_m.sentCount - sentBefore, g_m.flushes - flushesBefore, (unsigned)(g_h1n.net.stGateOk - okBefore),
-                       (unsigned)(g_h1n.net.stGateWin - winBefore), (unsigned)g_h1n.net.stGateConn,
-                       (unsigned)g_h1n.net.stGateNo, g_h1n.net.nextSend[1], g_h1n.net.nextSend[2], g_h1n.net.nextSend[3],
-                       guests, nextBefore[1], nextBefore[2], nextBefore[3]);
+            const int guests = machines - 1;
+            if (g_m.sentCount != 12 * guests || g_m.flushes != 4 * guests || *(int32_t*)H1nAt(H1N_FLUSHED) != -1 ||
+                *(int32_t*)H1nAt(H1N_FLOW_OK) != 1 || *(uint8_t*)H1nAt(H1N_FLOW_FLAG) != 1 || g_m.gates != 4 * guests ||
+                g_m.lastGate != guests) {
+                printf("  FAIL %d players, resender: sent %d, flushes %d, gates %d (last %d), flushed flag %d, flow ok %d,"
+                       " guard %u\n", machines, g_m.sentCount, g_m.flushes, g_m.gates, g_m.lastGate,
+                       *(int32_t*)H1nAt(H1N_FLUSHED), *(int32_t*)H1nAt(H1N_FLOW_OK), (unsigned)*(uint8_t*)H1nAt(H1N_FLOW_FLAG));
                 ++fails;
             }
-        }
-        g_h1LogCount = 0;
-        // the link in the line comes from the stream of the guest's transport channel: its times are
-        // low words of the tick count (a signed 16-bit age: up to 32 s)
-        const uint32_t nowMs = GetTickCount();
-        *(uint16_t*)(g_wStream + 1 * 0xD0 + H1S_LAST_TX) = (uint16_t)(nowMs - 30000);
-        *(uint16_t*)(g_wStream + 1 * 0xD0 + H1S_LAST_RX) = (uint16_t)(nowMs - 20000);
-        H1NetLog(1000 * machines);                      // the worker thread's call: once, then every 100 ms
-        H1NetLog(1000 * machines + 50);
-        char wantGates[80];
-        sprintf_s(wantGates, "gates ok %d (refused: connection 0, window %d, other 0)", 4 * guests, guests);
-        const char* link = g_h1LogCount ? strstr(g_h1Log[0], "link to machine 1: known, state 2, window 3, last packet sent ") : NULL;
-        int txAge = -1, rxAge = -1;
-        if (link)
-            sscanf(link, "link to machine 1: known, state 2, window 3, last packet sent %d ms ago, received %d ms ago", &txAge, &rxAge);
-        if (g_h1LogCount != 1 || !strstr(g_h1Log[0], "net4: host") || !strstr(g_h1Log[0], "records sent 12/") ||
-            !strstr(g_h1Log[0], wantGates) || !link ||
-            txAge < 30000 || txAge > 30100 || rxAge < 20000 || rxAge > 20100) {
-            printf("  FAIL %d players: %d log lines, first \"%s\"\n", machines, g_h1LogCount, g_h1LogCount ? g_h1Log[0] : "");
-            ++fails;
-        }
-        if (machines == 2) {
-            // a fault inside the resender is caught: the transport switches itself off for the session
-            // and the log says where it happened and doing what
-            uint8_t* const savedData = *(uint8_t**)H1nAt(H1N_OUT_QUEUE);
-            *(uint8_t**)H1nAt(H1N_OUT_QUEUE) = (uint8_t*)(uintptr_t)0x1000;   // unmapped: the first record cannot be read
-            *(uint8_t*)H1nAt(H1N_FLOW_FLAG) = 0;
+            const int hostSent = g_m.sentCount;
+            // every record the passes sent carries the resender's stamp in the stock field (+0x68): the
+            // 12 sends went to as many different records as there are (never-sent ones first)
+            int stamped = 0;
+            for (int i = 0; i < *queued; ++i)
+                stamped += *(int32_t*)(g_wQueue + (size_t)i * hq_h1::kRecord + hq_h1::kRecordSent) != 0;
+            // the gate was asked for PEERS 1..n, one pass after the other, whatever their records are
+            bool asked = g_m.gates == 4 * guests;
+            for (int i = 0; asked && i < g_m.gates; ++i) asked = g_m.gatePeers[i] == i % guests + 1;
+            if (!asked || g_h1n.peerCount != guests) {
+                printf("  FAIL %d players (layout %d): the gate was asked for", machines, layout);
+                for (int i = 0; i < g_m.gates && i < 16; ++i) printf(" %d", g_m.gatePeers[i]);
+                printf(" (want 1..%d four times over)\n", guests);
+                ++fails;
+            }
+            if (g_h1n.net.stGateOk != (uint32_t)(4 * guests) || g_h1n.net.stGateConn || g_h1n.net.stGateWin ||
+                g_h1n.net.stGateNo || stamped != *queued) {
+                printf("  FAIL %d players, resender: gates ok %u (refused %u/%u/%u), %d of %d records stamped\n", machines,
+                       g_h1n.net.stGateOk, g_h1n.net.stGateConn, g_h1n.net.stGateWin, g_h1n.net.stGateNo, stamped, *queued);
+                ++fails;
+            }
+            // a closed gate ends the guest's pass: nothing is sent and nothing flushed, and the records the
+            // plan had as never sent stay so. The engine's gate answers in the low byte only (0x...00 when
+            // closed); v0.14-h1.5 read the whole register and sent on - in the test of 2026-12-24 that put
+            // 2700 copies of two records into the engine's queue while a guest was still loading
+            {
+                const int sentBefore = g_m.sentCount, flushesBefore = g_m.flushes;
+                int32_t nextBefore[hq_h1::kPlayers];
+                memcpy(nextBefore, g_h1n.net.nextSend, sizeof(nextBefore));
+                const uint32_t okBefore = g_h1n.net.stGateOk, winBefore = g_h1n.net.stGateWin;
+                g_m.gateOpen = 0;
+                for (int p = 1; p < machines; ++p)                                   // the record's channel: full
+                    *(uint8_t*)(g_wTCh + g_wMap[p] * H1M_MACHINE_SIZE + H1X_ACKED) = (uint8_t)(12 + g_wMap[p] - 0x20);
+                *(uint8_t*)H1nAt(H1N_FLOW_FLAG) = 0;
+                resend();
+                g_m.gateOpen = 1;
+                for (int p = 1; p < machines; ++p) *(uint8_t*)(g_wTCh + g_wMap[p] * H1M_MACHINE_SIZE + H1X_ACKED) = 10;
+                if (g_m.sentCount != sentBefore || g_m.flushes != flushesBefore || g_h1n.net.stGateOk != okBefore ||
+                    g_h1n.net.stGateWin != winBefore + (uint32_t)guests || g_h1n.net.stGateConn || g_h1n.net.stGateNo ||
+                    memcmp(nextBefore, g_h1n.net.nextSend, sizeof(nextBefore)) != 0) {
+                    printf("  FAIL %d players: a closed gate: sent %d more, flushed %d more, gates ok +%u, refused window +%u,"
+                           " connection %u, other %u, next %d/%d/%d (want 0, 0, 0, %d, 0, 0, %d/%d/%d)\n", machines,
+                           g_m.sentCount - sentBefore, g_m.flushes - flushesBefore, (unsigned)(g_h1n.net.stGateOk - okBefore),
+                           (unsigned)(g_h1n.net.stGateWin - winBefore), (unsigned)g_h1n.net.stGateConn,
+                           (unsigned)g_h1n.net.stGateNo, g_h1n.net.nextSend[1], g_h1n.net.nextSend[2], g_h1n.net.nextSend[3],
+                           guests, nextBefore[1], nextBefore[2], nextBefore[3]);
+                    ++fails;
+                }
+            }
             g_h1LogCount = 0;
-            const uint8_t faulted = resend();
-            *(uint8_t**)H1nAt(H1N_OUT_QUEUE) = savedData;
-            const int lines = H1Logged("halo1 net4:");
-            if (faulted != 0 || g_h1n.net.active || g_h1n.failed != g_h1n.session ||
-                H1Logged("exception C0000005 in the resender") != 1 || H1Logged("fault at WTSAPI32.dll+") != 1 ||
-                H1Logged("reading the record queue") != 1 || H1Logged("read address 1064") != 1 || lines != 3) {
-                printf("  FAIL %d players: a fault in the resender: returned %u, active %d, %d lines\n", machines,
-                       (unsigned)faulted, g_h1n.net.active, lines);
-                for (int i = 0; i < g_h1LogCount; ++i) printf("   %s\n", g_h1Log[i]);
-                ++fails;
-            }
-        }
-        // ---- every guest reads what it was sent, pops the records, merges them into its blob
-        for (int p = 1; p < machines; ++p) {
-            H1World(p, machines);
-            tick();
-            const uint8_t wantGuests = (uint8_t)(((1 << machines) - 2) & ~(1 << p));
-            if (!g_h1n.net.active || g_h1n.net.role != p || g_h1n.net.guests != wantGuests) {
-                printf("  FAIL %d players, guest %d start: active %d, role %d, guests %x\n", machines, p, g_h1n.net.active,
-                       g_h1n.net.role, (unsigned)g_h1n.net.guests);
-                ++fails;
-            }
-            // the worker thread's line on a guest finds the link to the host: through the index the stock
-            // RAW sender hands the gate (v0.14-h1.5 looked up "the host machine" and said "unknown" all
-            // through the test of 2026-12-24)
-            g_h1LogCount = 0;
-            H1NetLog(1000 * machines + 500 + 100 * p);
+            // the link in the line comes from the stream of the guest's transport channel: its times are
+            // low words of the tick count (a signed 16-bit age: up to 32 s)
+            const uint32_t nowMs = GetTickCount();
+            *(uint16_t*)(g_wStream + g_wMap[1] * 0xD0 + H1S_LAST_TX) = (uint16_t)(nowMs - 30000);
+            *(uint16_t*)(g_wStream + g_wMap[1] * 0xD0 + H1S_LAST_RX) = (uint16_t)(nowMs - 20000);
+            H1NetLog(1000 * machines);                      // the worker thread's call: once, then every 100 ms
+            H1NetLog(1000 * machines + 50);
+            char wantGates[80];
+            sprintf_s(wantGates, "gates ok %d (refused: connection 0, window %d, other 0)", 4 * guests, guests);
+            // the link of PEER 1: found through M+0x58[1] whatever its record is (2 + the record: its window)
             char wantLink[96];
-            sprintf_s(wantLink, "link to the host (index 0): known, state 2, window 2");
-            if (g_h1LogCount != 1 || !strstr(g_h1Log[0], "net4: guest") || !strstr(g_h1Log[0], wantLink)) {
-                printf("  FAIL %d players, guest %d: %d log lines, first \"%s\"\n", machines, p, g_h1LogCount,
-                       g_h1LogCount ? g_h1Log[0] : "");
+            sprintf_s(wantLink, "link to peer 1: known, state 2, window %d, last packet sent ", 2 + g_wMap[1]);
+            const char* link = g_h1LogCount ? strstr(g_h1Log[0], wantLink) : NULL;
+            int txAge = -1, rxAge = -1;
+            if (link)
+                sscanf(link, "link to peer 1: known, state 2, window %*d, last packet sent %d ms ago, received %d ms ago",
+                       &txAge, &rxAge);
+            if (g_h1LogCount != 1 || !strstr(g_h1Log[0], "net4: host") || !strstr(g_h1Log[0], "records sent 12/") ||
+                !strstr(g_h1Log[0], wantGates) || !link ||
+                txAge < 30000 || txAge > 30100 || rxAge < 20000 || rxAge > 20100) {
+                printf("  FAIL %d players: %d log lines, first \"%s\"\n", machines, g_h1LogCount, g_h1LogCount ? g_h1Log[0] : "");
                 ++fails;
             }
-            uint8_t rec[hq_h1::kRecord];
-            bool seenNumber[16] = {false};
-            for (int index = 0; index < hostSent; ++index) {
-                if (g_h1Sent[index].mask != (1u << p)) continue;
-                if (g_h1Sent[index].id != 102) {
-                    printf("  FAIL %d players: send %d went with id %d (want 102)\n", machines, index, g_h1Sent[index].id);
+            if (machines == 2) {
+                // a fault inside the resender is caught: the transport switches itself off for the session
+                // and the log says where it happened and doing what
+                uint8_t* const savedData = *(uint8_t**)H1nAt(H1N_OUT_QUEUE);
+                *(uint8_t**)H1nAt(H1N_OUT_QUEUE) = (uint8_t*)(uintptr_t)0x1000;   // unmapped: the first record cannot be read
+                *(uint8_t*)H1nAt(H1N_FLOW_FLAG) = 0;
+                g_h1LogCount = 0;
+                const uint8_t faulted = resend();
+                *(uint8_t**)H1nAt(H1N_OUT_QUEUE) = savedData;
+                const int lines = H1Logged("halo1 net4:");
+                if (faulted != 0 || g_h1n.net.active || g_h1n.failed != g_h1n.session ||
+                    H1Logged("exception C0000005 in the resender") != 1 || H1Logged("fault at WTSAPI32.dll+") != 1 ||
+                    H1Logged("reading the record queue") != 1 || H1Logged("read address 1064") != 1 || lines != 3) {
+                    printf("  FAIL %d players: a fault in the resender: returned %u, active %d, %d lines\n", machines,
+                           (unsigned)faulted, g_h1n.net.active, lines);
+                    for (int i = 0; i < g_h1LogCount; ++i) printf("   %s\n", g_h1Log[i]);
                     ++fails;
                 }
-                H1ReadSent(decode, index, rec);
-                const int number = *(int32_t*)(rec + 0x64);
-                if (number < first || number > kFirst + 2 || g_m.badToken) {
-                    printf("  FAIL %d players, guest %d: send %d carries record %d (want %d..%d), bad tokens %d\n", machines, p,
-                           index, number, first, kFirst + 2, g_m.badToken);
-                    ++fails;
-                    continue;
-                }
-                if (number >= kFirst - 3) seenNumber[number - (kFirst - 3)] = true;
-                // the stock fields: the host's action and the guest's own, as the host recorded them
-                // (the records the test queued by hand carry nothing)
-                uint8_t want[hq_h1::kAction] = {0}, slot1[hq_h1::kAction] = {0}, want1[hq_h1::kAction] = {0};
-                if (number >= kFirst) {
-                    hq_h1::Compact(want, blob + 0xC, 0);
-                    hq_h1::SlotFrom(slot1, g_wRaw[1].action);       // the stock record carries guest 1's action
-                    hq_h1::Compact(want1, slot1, 1);
-                }
-                if (memcmp(rec, want, hq_h1::kAction) != 0 || memcmp(rec + hq_h1::kAction, want1, hq_h1::kAction) != 0) {
-                    printf("  FAIL %d players, guest %d: the stock actions of record %d differ\n", machines, p, number);
+            }
+            // ---- every guest reads what it was sent, pops the records, merges them into its blob
+            for (int p = 1; p < machines; ++p) {
+                H1World(p, machines);
+                tick();
+                const uint8_t wantGuests = (uint8_t)(((1 << machines) - 2) & ~(1 << p));
+                if (!g_h1n.net.active || g_h1n.net.role != p || g_h1n.net.guests != wantGuests) {
+                    printf("  FAIL %d players, guest %d start: active %d, role %d, guests %x\n", machines, p, g_h1n.net.active,
+                           g_h1n.net.role, (unsigned)g_h1n.net.guests);
                     ++fails;
                 }
-                // the simulation: the record is taken, the stock merge fills slots 0 and 1, then the mod's part
-                memcpy(g_m.inQueue, rec, hq_h1::kRecord);
-                g_m.inCount = 1;
-                uint8_t mine[0xC + 4 * hq_h1::kAction];
-                memset(mine, 0, sizeof(mine));
-                pop(mine);
-                *(uint32_t*)(mine + 8) = 3;
-                memcpy(mine + 0xC, rec, hq_h1::kAction);
-                memcpy(mine + 0xC + hq_h1::kAction, rec + hq_h1::kAction, hq_h1::kAction);
-                H1nPostMerge(mine, (uint32_t*)(mine + 8));
-                for (int q = 2; q < 4; ++q) {
-                    const bool present = q < machines && number >= kFirst;
-                    memset(want, 0, sizeof(want));
-                    if (present) {
-                        hq_h1::SlotFrom(want, g_wRaw[q].action);      // the host's slot q ...
-                        uint8_t wire[hq_h1::kAction];
-                        hq_h1::Compact(wire, want, q);                // ... as the record carries it
-                        memset(want, 0, sizeof(want));
-                        hq_h1::SlotFrom(want, wire);
+                // the worker thread's line on a guest finds the link to the host: through the index the stock
+                // RAW sender hands the gate (v0.14-h1.5 looked up "the host machine" and said "unknown" all
+                // through the test of 2026-12-24)
+                g_h1LogCount = 0;
+                H1NetLog(1000 * machines + 500 + 100 * p);
+                char wantHost[96];
+                sprintf_s(wantHost, "link to the host (peer 0): known, state 2, window 2");
+                if (g_h1LogCount != 1 || !strstr(g_h1Log[0], "net4: guest") || !strstr(g_h1Log[0], wantHost)) {
+                    printf("  FAIL %d players, guest %d: %d log lines, first \"%s\"\n", machines, p, g_h1LogCount,
+                           g_h1LogCount ? g_h1Log[0] : "");
+                    ++fails;
+                }
+                uint8_t rec[hq_h1::kRecord];
+                bool seenNumber[16] = {false};
+                for (int index = 0; index < hostSent; ++index) {
+                    if (g_h1Sent[index].mask != (1u << p)) continue;
+                    if (g_h1Sent[index].id != 102) {
+                        printf("  FAIL %d players: send %d went with id %d (want 102)\n", machines, index, g_h1Sent[index].id);
+                        ++fails;
                     }
-                    if (memcmp(mine + 0xC + q * hq_h1::kAction, want, hq_h1::kAction) != 0) {
-                        printf("  FAIL %d players, guest %d: slot %d of record %d after the merge (%s)\n", machines, p, q,
-                               number, present ? "the action is wrong" : "an absent player was written");
+                    H1ReadSent(decode, index, rec);
+                    const int number = *(int32_t*)(rec + 0x64);
+                    if (number < first || number > kFirst + 2 || g_m.badToken) {
+                        printf("  FAIL %d players, guest %d: send %d carries record %d (want %d..%d), bad tokens %d\n", machines, p,
+                               index, number, first, kFirst + 2, g_m.badToken);
+                        ++fails;
+                        continue;
+                    }
+                    if (number >= kFirst - 3) seenNumber[number - (kFirst - 3)] = true;
+                    // the stock fields: the host's action and the guest's own, as the host recorded them
+                    // (the records the test queued by hand carry nothing)
+                    uint8_t want[hq_h1::kAction] = {0}, slot1[hq_h1::kAction] = {0}, want1[hq_h1::kAction] = {0};
+                    if (number >= kFirst) {
+                        hq_h1::Compact(want, blob + 0xC, 0);
+                        hq_h1::SlotFrom(slot1, g_wRaw[1].action);       // the stock record carries guest 1's action
+                        hq_h1::Compact(want1, slot1, 1);
+                    }
+                    if (memcmp(rec, want, hq_h1::kAction) != 0 || memcmp(rec + hq_h1::kAction, want1, hq_h1::kAction) != 0) {
+                        printf("  FAIL %d players, guest %d: the stock actions of record %d differ\n", machines, p, number);
+                        ++fails;
+                    }
+                    // the simulation: the record is taken, the stock merge fills slots 0 and 1, then the mod's part
+                    memcpy(g_m.inQueue, rec, hq_h1::kRecord);
+                    g_m.inCount = 1;
+                    uint8_t mine[0xC + 4 * hq_h1::kAction];
+                    memset(mine, 0, sizeof(mine));
+                    pop(mine);
+                    *(uint32_t*)(mine + 8) = 3;
+                    memcpy(mine + 0xC, rec, hq_h1::kAction);
+                    memcpy(mine + 0xC + hq_h1::kAction, rec + hq_h1::kAction, hq_h1::kAction);
+                    H1nPostMerge(mine, (uint32_t*)(mine + 8));
+                    for (int q = 2; q < 4; ++q) {
+                        const bool present = q < machines && number >= kFirst;
+                        memset(want, 0, sizeof(want));
+                        if (present) {
+                            hq_h1::SlotFrom(want, g_wRaw[q].action);      // the host's slot q ...
+                            uint8_t wire[hq_h1::kAction];
+                            hq_h1::Compact(wire, want, q);                // ... as the record carries it
+                            memset(want, 0, sizeof(want));
+                            hq_h1::SlotFrom(want, wire);
+                        }
+                        if (memcmp(mine + 0xC + q * hq_h1::kAction, want, hq_h1::kAction) != 0) {
+                            printf("  FAIL %d players, guest %d: slot %d of record %d after the merge (%s)\n", machines, p, q,
+                                   number, present ? "the action is wrong" : "an absent player was written");
+                            ++fails;
+                        }
+                    }
+                    const uint32_t wantMerged = 3 | (number >= kFirst ? ((uint32_t)wantMask & 0xCu) : 0u);
+                    if (*(uint32_t*)(mine + 8) != wantMerged) {
+                        printf("  FAIL %d players, guest %d: mask after the merge of %d is %x (want %x)\n", machines, p, number,
+                               *(uint32_t*)(mine + 8), (unsigned)wantMerged);
                         ++fails;
                     }
                 }
-                const uint32_t wantMerged = 3 | (number >= kFirst ? ((uint32_t)wantMask & 0xCu) : 0u);
-                if (*(uint32_t*)(mine + 8) != wantMerged) {
-                    printf("  FAIL %d players, guest %d: mask after the merge of %d is %x (want %x)\n", machines, p, number,
-                           *(uint32_t*)(mine + 8), (unsigned)wantMerged);
+                // guest 1 has acknowledged 996: in four passes it must have got every record from 997 on
+                if (p == 1) {
+                    for (int n = kFirst - 3; n <= kFirst + 2; ++n) {
+                        if (seenNumber[n - (kFirst - 3)]) continue;
+                        printf("  FAIL %d players: guest 1 was not sent record %d in four passes\n", machines, n);
+                        ++fails;
+                    }
+                }
+                if (g_h1n.net.stDec != 12 || g_h1n.net.stMerged != 12 || g_m.pops != 12 || g_m.badToken) {
+                    printf("  FAIL %d players, guest %d: decoded %u, merged %u, popped %d, bad tokens %d (want 12, 12, 12, 0)\n",
+                           machines, p, g_h1n.net.stDec, g_h1n.net.stMerged, g_m.pops, g_m.badToken);
                     ++fails;
                 }
             }
-            // guest 1 has acknowledged 996: in four passes it must have got every record from 997 on
-            if (p == 1) {
-                for (int n = kFirst - 3; n <= kFirst + 2; ++n) {
-                    if (seenNumber[n - (kFirst - 3)]) continue;
-                    printf("  FAIL %d players: guest 1 was not sent record %d in four passes\n", machines, n);
+            // ---- skins: the host keeps every guest's and writes each into that player's record
+            H1World(0, machines);
+            tick();
+            for (int p = 1; p < machines; ++p) {
+                uint8_t skins[hq_h1::kSkins];
+                for (int i = 0; i < hq_h1::kSkins; ++i) skins[i] = (uint8_t)(0x30 * p + i);
+                holder[0] = skins;
+                holder[1] = img + H1N_TYPE_SKINS;
+                dispatch(sink, 0x7FFF000000000000ll | (unsigned)p, 3, 0, holder);
+                if (!(g_h1n.net.skinsHave & (1u << p)) || memcmp(g_h1n.net.skins[p], skins, hq_h1::kSkins) != 0) {
+                    printf("  FAIL %d players: the skins of guest %d are not kept\n", machines, p);
                     ++fails;
                 }
             }
-            if (g_h1n.net.stDec != 12 || g_h1n.net.stMerged != 12 || g_m.pops != 12 || g_m.badToken) {
-                printf("  FAIL %d players, guest %d: decoded %u, merged %u, popped %d, bad tokens %d (want 12, 12, 12, 0)\n",
-                       machines, p, g_h1n.net.stDec, g_h1n.net.stMerged, g_m.pops, g_m.badToken);
+            *(uint8_t*)H1nAt(H1_SKINS_HAVE) = 1;
+            tick();
+            for (int q = 0; q < 4; ++q) {
+                const bool want = q >= 1 && q < machines;
+                bool has = false;
+                for (int i = 0; i < hq_h1::kSkins; ++i) has |= players[q * H1_PLAYER_SIZE + 0xAE + i] != 0;
+                if (has != want) {
+                    printf("  FAIL %d players: player %d's record has skins: %d (want %d)\n", machines, q, has, want);
+                    ++fails;
+                }
+            }
+            if (g_m.tickFlag != 0) {
+                printf("  FAIL %d players: the stock tick would apply skins again (flag %d)\n", machines, g_m.tickFlag);
                 ++fails;
             }
-        }
-        // ---- skins: the host keeps every guest's and writes each into that player's record
-        H1World(0, machines);
-        tick();
-        for (int p = 1; p < machines; ++p) {
+            // a guest: the host's skins (whatever the sender argument says) go into player 0's record
+            H1World(machines - 1, machines);
+            tick();
             uint8_t skins[hq_h1::kSkins];
-            for (int i = 0; i < hq_h1::kSkins; ++i) skins[i] = (uint8_t)(0x30 * p + i);
+            for (int i = 0; i < hq_h1::kSkins; ++i) skins[i] = (uint8_t)(0x90 + i);
             holder[0] = skins;
             holder[1] = img + H1N_TYPE_SKINS;
-            dispatch(sink, 0x7FFF000000000000ll | (unsigned)p, 3, 0, holder);
-            if (!(g_h1n.net.skinsHave & (1u << p)) || memcmp(g_h1n.net.skins[p], skins, hq_h1::kSkins) != 0) {
-                printf("  FAIL %d players: the skins of guest %d are not kept\n", machines, p);
+            dispatch(sink, 0x1234000000000000ll, 3, 0, holder);
+            *(uint8_t*)H1nAt(H1_SKINS_HAVE) = 1;
+            tick();
+            if (memcmp(players + 0xAE, skins, hq_h1::kSkins) != 0 ||
+                memcmp(players + H1_PLAYER_SIZE * (machines - 1) + 0xAE, skins, hq_h1::kSkins) == 0) {
+                printf("  FAIL %d players: on a guest the host's skins must land in player 0's record only\n", machines);
+                ++fails;
+            }
+            // an input from a machine that is not in the game: with one guest it can only be that guest,
+            // with more the sender has to say it - here it says "7", which is nobody's
+            H1World(0, machines);
+            tick();
+            H1CraftRaw(g_wRaw[0], 7, 0, 1, 5);
+            holder[0] = &g_wRaw[0];
+            holder[1] = img + H1N_TYPE_RAW;
+            dispatch(sink, 7, 1, 0, holder);
+            const int haveAny = g_h1n.net.have[1] + g_h1n.net.have[2] + g_h1n.net.have[3];
+            if (haveAny != (machines == 2 ? 1 : 0)) {
+                printf("  FAIL %d players: an input from peer 7: kept for %d guests (want %d)\n", machines, haveAny,
+                       machines == 2 ? 1 : 0);
                 ++fails;
             }
         }
-        *(uint8_t*)H1nAt(H1_SKINS_HAVE) = 1;
-        tick();
-        for (int q = 0; q < 4; ++q) {
-            const bool want = q >= 1 && q < machines;
-            bool has = false;
-            for (int i = 0; i < hq_h1::kSkins; ++i) has |= players[q * H1_PLAYER_SIZE + 0xAE + i] != 0;
-            if (has != want) {
-                printf("  FAIL %d players: player %d's record has skins: %d (want %d)\n", machines, q, has, want);
+    }
+
+    // ---- the gate hook. The stock RAW sender asks the gate for "1 - the peer of the local record":
+    // the host (peer 0) for the stock game's one guest, but -1 for a guest of peer 2 and -2 for one
+    // of peer 3. Called from anywhere else the gate sees the index it was given
+    struct { int role; int32_t peer; bool fromRaw; int32_t want; } gates[] = {
+        {1, 0, true, 0},          // the stock guest: as stock
+        {2, -1, true, 0},         // guest 2: the host, not what M+0x58[-1] holds
+        {3, -2, true, 0},         // guest 3
+        {2, -1, false, -1},       // another caller: nothing is changed
+        {0, 1, true, 1},          // the host: nothing is changed
+        {1, 0, false, 0},
+    };
+    const void* rawRet = H1nAt(H1N_GATE_RET_RAW);
+    for (const auto& t : gates) {
+        const int32_t got = H1nGatePeer(t.role, t.peer, t.fromRaw ? rawRet : (const void*)&g_m, rawRet);
+        if (got != t.want) {
+            printf("  FAIL the gate hook: role %d, index %d, from the RAW sender %d -> %d (want %d)\n", t.role, t.peer,
+                   t.fromRaw ? 1 : 0, got, t.want);
+            ++fails;
+        }
+    }
+    // through the hook itself, called from here: the gate gets what it was given. (The RAW sender's
+    // own call cannot be made from the test: its return address lies inside the engine's code.)
+    g_h1n.net.active = 1;
+    g_h1n.net.role = 2;
+    g_m.gates = 0;
+    ((uint8_t (*)(void*, int32_t))H1nAt(H1N_GATE))(g_wM, -1);
+    if (g_m.gates != 1 || g_m.lastGate != -1) {
+        printf("  FAIL the gate hook: asked %d times, last index %d (want 1, -1)\n", g_m.gates, g_m.lastGate);
+        ++fails;
+    }
+    g_h1n.net.active = 0;
+
+
+    // ---- the engine's session: as many players as MCC brought, and the role is the local machine's
+    // own peer - the engine gives the user to the player whose index is the role
+    H1Layout(0, 4);                                                   // a record per peer, as with two players
+    {
+        struct { int32_t stock, own, members, role, players; bool want; } starts[] = {
+            {0, 0, 3, 0, 3, true},        // the host of three
+            {0, -1, 4, 0, 4, true},       // the host is peer 0 whatever its record says
+            {1, 1, 3, 1, 3, true},        // the stock guest among three
+            {1, 2, 3, 2, 3, true},        // the second guest: player 2
+            {1, 3, 4, 3, 4, true},        // the third
+            {1, 3, 3, 3, 4, true},        // a peer above the member count still gets its player
+            {1, 2, 9, 2, 4, true},        // never more than the engine's four slots
+            {1, -1, 3, 0, 0, false},      // the guest's own peer is not known yet: nothing is changed
+            {1, 0, 3, 0, 0, false},       // a guest is never peer 0
+            {-1, 1, 3, 0, 0, false},      // no networked session
+            {1, 1, 1, 0, 0, false},       // nobody came
+            {1, 4, 3, 0, 0, false},       // outside the engine's slots
+        };
+        for (const auto& t : starts) {
+            H1nStart got = {-9, -9};
+            const bool ok = H1nStartValues(t.stock, t.own, t.members, &got) == t.want &&
+                            (!t.want || (got.role == t.role && got.players == t.players));
+            if (!ok) {
+                printf("  FAIL session start: stock role %d, own peer %d, members %d -> told %d, role %d, players %d"
+                       " (want %d, %d, %d)\n", t.stock, t.own, t.members, t.want ? 1 : 0, got.role, got.players, t.want ? 1 : 0,
+                       t.role, t.players);
                 ++fails;
             }
         }
-        if (g_m.tickFlag != 0) {
-            printf("  FAIL %d players: the stock tick would apply skins again (flag %d)\n", machines, g_m.tickFlag);
+        // through the hook at FUN_1804150f0, as the stock session setup calls it: a guest of peer 2
+        // that the stock code just made "the client" of two players
+        const void (*sessionFix)(void*) = (const void (*)(void*))H1nAt(H1N_SESSION_FIX);
+        H1World(2, 3);
+        *(int32_t*)(img + H1_IS_CLIENT) = 1;                          // what FUN_180067ab0 stored
+        *(int16_t*)(img + H1_PLAYER_COUNT) = 2;
+        g_h1LogCount = 0;
+        g_m.fixCalls = 0;
+        sessionFix((void*)(uintptr_t)0x1234);
+        if (g_m.fixCalls != 1 || H1nI32(H1_IS_CLIENT) != 2 || *(uint16_t*)H1nAt(H1_PLAYER_COUNT) != 3 ||
+            H1Logged("session start: role 1 -> 2, players 2 -> 3 (mcc members 3, own peer 2)") != 1 || g_h1LogCount != 1) {
+            printf("  FAIL session start hook: stock function ran %d times, role %d, players %d, %d lines\n", g_m.fixCalls,
+                   H1nI32(H1_IS_CLIENT), *(uint16_t*)H1nAt(H1_PLAYER_COUNT), g_h1LogCount);
+            for (int i = 0; i < g_h1LogCount; ++i) printf("   %s\n", g_h1Log[i]);
             ++fails;
         }
-        // a guest: the host's skins (whatever the sender argument says) go into player 0's record
-        H1World(machines - 1, machines);
-        tick();
-        uint8_t skins[hq_h1::kSkins];
-        for (int i = 0; i < hq_h1::kSkins; ++i) skins[i] = (uint8_t)(0x90 + i);
-        holder[0] = skins;
-        holder[1] = img + H1N_TYPE_SKINS;
-        dispatch(sink, 0x1234000000000000ll, 3, 0, holder);
-        *(uint8_t*)H1nAt(H1_SKINS_HAVE) = 1;
-        tick();
-        if (memcmp(players + 0xAE, skins, hq_h1::kSkins) != 0 ||
-            memcmp(players + H1_PLAYER_SIZE * (machines - 1) + 0xAE, skins, hq_h1::kSkins) == 0) {
-            printf("  FAIL %d players: on a guest the host's skins must land in player 0's record only\n", machines);
+        sessionFix(NULL);                                             // the tick repeats it: nothing is left
+        if (g_m.fixCalls != 2 || g_h1LogCount != 1 || H1nI32(H1_IS_CLIENT) != 2) {
+            printf("  FAIL session start hook: the second call changed something (%d lines)\n", g_h1LogCount);
             ++fails;
         }
-        // an input from a machine that is not in the game: with one guest it can only be that guest,
-        // with more the sender has to say it - here it says "7", which is nobody's
-        H1World(0, machines);
-        tick();
-        H1CraftRaw(g_wRaw[0], 7, 0, 1, 5);
-        holder[0] = &g_wRaw[0];
-        holder[1] = img + H1N_TYPE_RAW;
-        dispatch(sink, 7, 1, 0, holder);
-        const int haveAny = g_h1n.net.have[1] + g_h1n.net.have[2] + g_h1n.net.have[3];
-        if (haveAny != (machines == 2 ? 1 : 0)) {
-            printf("  FAIL %d players: an input from machine 7: kept for %d guests (want %d)\n", machines, haveAny,
-                   machines == 2 ? 1 : 0);
+        // the own peer not known yet (the host's membership may come after the session start): the
+        // stock values stay, and the first tick that knows the peer sets them - before the transport
+        // reads the role
+        H1World(2, 3);
+        *(int32_t*)(img + H1_IS_CLIENT) = 1;
+        *(int16_t*)(img + H1_PLAYER_COUNT) = 2;
+        *(int32_t*)(g_wMachines + 2 * H1M_MACHINE_SIZE + 8) = -1;     // the local record: no peer yet
+        g_h1LogCount = 0;
+        sessionFix(NULL);
+        if (H1nI32(H1_IS_CLIENT) != 1 || *(uint16_t*)H1nAt(H1_PLAYER_COUNT) != 2 || g_h1LogCount != 0) {
+            printf("  FAIL session start hook: without the own peer the role is %d, players %d, %d lines (want 1, 2, 0)\n",
+                   H1nI32(H1_IS_CLIENT), *(uint16_t*)H1nAt(H1_PLAYER_COUNT), g_h1LogCount);
             ++fails;
         }
+        *(int32_t*)(g_wMachines + 2 * H1M_MACHINE_SIZE + 8) = 2;
+        tick();
+        if (H1nI32(H1_IS_CLIENT) != 2 || *(uint16_t*)H1nAt(H1_PLAYER_COUNT) != 3 || !g_h1n.net.active ||
+            g_h1n.net.role != 2) {
+            printf("  FAIL session start by the tick: role %d, players %d, active %d, transport role %d (want 2, 3, 1, 2)\n",
+                   H1nI32(H1_IS_CLIENT), *(uint16_t*)H1nAt(H1_PLAYER_COUNT), g_h1n.net.active, g_h1n.net.role);
+            ++fails;
+        }
+        // the host: the stock builder and merge run only when the peer DAT_181be96fc is joined. The
+        // stock game keeps "the one client" there; when it is nobody, it becomes the first guest -
+        // a joined guest is left alone, and a guest never touches it
+        H1World(0, 4);
+        *(int32_t*)(img + H1_REMOTE_PEER) = 7;
+        tick();
+        const int32_t nobody = H1nI32(H1_REMOTE_PEER);
+        H1World(0, 4);
+        *(int32_t*)(img + H1_REMOTE_PEER) = 3;
+        tick();
+        const int32_t third = H1nI32(H1_REMOTE_PEER);
+        H1World(2, 4);
+        *(int32_t*)(img + H1_REMOTE_PEER) = 5;
+        tick();
+        if (nobody != 1 || third != 3 || H1nI32(H1_REMOTE_PEER) != 5) {
+            printf("  FAIL the stock peer: nobody -> %d, guest 3 -> %d, on a guest stays %d (want 1, 3, 5)\n", nobody, third,
+                   H1nI32(H1_REMOTE_PEER));
+            ++fails;
+        }
+        // the engine's table of players and users: one line when it changes, none while it stays
+        static int32_t users[0xB8 / 4 + 4];
+        memset(users, 0xFF, sizeof(users));
+        users[H1_USER_PLAYER / 4 + 2] = 0;                            // player 2 has user 0
+        users[H1_PLAYER_OF_USER / 4] = 2;                             // user 0 is player 2
+        H1World(2, 3);
+        tick();
+        *(void**)(img + H1_USER_GLOBALS) = users;
+        g_h1LogCount = 0;
+        H1NetLog(9000);
+        const int lines = g_h1LogCount;
+        H1NetLog(9500);
+        // (the second call is half a second later: its state line comes, the table's does not)
+        if (lines != 2 || g_h1LogCount != 3 ||
+            H1Logged("engine table: player -> user -1/-1/0/-1, user -> player 2/-1/-1/-1") != 1) {
+            printf("  FAIL the engine table line: %d lines, then %d (want 2, 3)\n", lines, g_h1LogCount);
+            for (int i = 0; i < g_h1LogCount; ++i) printf("   %s\n", g_h1Log[i]);
+            ++fails;
+        }
+        *(void**)(img + H1_USER_GLOBALS) = NULL;
     }
 
     // ---- the peers the glue's sends go to
@@ -1063,6 +1271,18 @@ static int CheckMcc(const wchar_t* path) {
         const uint8_t* have = at(p.rva, p.n);
         bool ok = have && memcmp(have, p.sig, p.n) == 0 && have[p.at] == p.from && p.sig[p.at] == p.from &&
                   p.at < p.n && p.n <= 24;
+        printf("%-4s %-24s rva %08x n=%d (byte %d)\n", ok ? "ok" : "BAD", p.what, p.rva, (int)p.n, (int)p.at);
+        bad += !ok;
+    }
+    for (int i = 0; i < (int)H1_MCC_PATCH_COUNT; ++i) {
+        const H1MccPatch& p = kH1MccPatches[i];
+        const MccPatch& m = kMccPatches[i];       // the compare this jump is read after
+        uint8_t want[16];
+        memcpy(want, p.sig, p.n);
+        want[m.at] = m.from;                      // the file: that compare is not patched yet
+        const uint8_t* have = at(p.rva - p.at, p.n);
+        const bool ok = have && p.n <= 16 && memcmp(have, want, p.n) == 0 && have[p.at] == p.from && p.to == 0x7C &&
+                        m.rva + m.at == p.rva - p.at + m.at;
         printf("%-4s %-24s rva %08x n=%d (byte %d)\n", ok ? "ok" : "BAD", p.what, p.rva, (int)p.n, (int)p.at);
         bad += !ok;
     }

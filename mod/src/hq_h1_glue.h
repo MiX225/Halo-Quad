@@ -3,8 +3,9 @@
 // hq_hook.h. Off by default (h1_net4=1 switches it on) and installed only when every signature in
 // kH1Sigs matches the LOADED image (H1SigDiff: three rows hold addresses the loader moves). With
 // two players it already replaces the stock transport with the N-player one
-// (the record then says that players 2 and 3 are absent), so two players can check it; nothing in
-// the simulation is touched. The logic on the stock formats is in hq_h1_net.h.
+// (the record then says that players 2 and 3 are absent), so two players can check it. The player
+// count of the engine and MCC's lobby cap open together with the transport (H1LobbyInstall in
+// haloquad.cpp). The logic on the stock formats is in hq_h1_net.h.
 //
 // What it changes:
 //   host  dispatcher: every guest's RAW input is kept; the stock code sees one remote whose pause
@@ -19,8 +20,17 @@
 //   guest decode: the 2 bits and the actions go into the side table
 //         after the stock merge: slots 2 and 3 of the blob come from the side table
 //         engine send: everything goes to the host (stock: 1 - own peer)
+//         engine send gate: called by the stock RAW sender, it is asked for the host (stock: 1 - own
+//         peer, which is not the host for guests 2 and 3)
 //   both  tick: when the stock code would apply skins, every known player's skins go into that
 //         player's record (stock: the last received skins go into player 1 - is_client)
+//   engine session start: after the stock setup the engine simulates as many players as MCC brought
+//         (stock: 2) and the role is the local machine's own peer (stock: a boolean) - which is
+//         what makes the local user player p = peer p (H1nStartValues)
+//
+// Indices: the engine's gate, its table M+0x58 and the dispatcher's sender argument all speak of
+// PEERS (the host is 0, guests 1..3 as the host numbered them at join), not of the membership's
+// record indices. The two agree with two players only (v0.14-h1.6 and before mixed them up).
 //
 // The log: while the transport works, ten lines a second say what the engine's channel to the other
 // player looks like - the connection's state, the send window the gate insists on, and how long ago
@@ -39,8 +49,9 @@ struct H1Net {
     int32_t synthSeq;           // host: rising sequence numbers for the RAW inputs the stock code sees
     int32_t lastPopped;         // guest: the record the stock merge has just taken
     int popped;
-    int32_t peers[hq_h1::kPlayers];      // host: the guests' peer indices (bits of a packet mask)
-    int32_t machines[hq_h1::kPlayers];   // ... and their machine indices (what the gate takes)
+    int32_t peers[hq_h1::kPlayers];      // host: the guests' peer indices - the index the gate and the
+                                          //   link lookup take (bits of a packet mask as well). NOT the
+                                          //   guests' record indices: those are the same with two players only
     int peerCount;
     HMODULE self;               // this module: to name the module a fault was in
     int stage, stageIndex;      // host: what the resender is doing, and with which record
@@ -68,6 +79,7 @@ struct H1Net {
     uint8_t (*gate)(void*, int32_t);
     void (*flush)(void*);
     void (*erase)(void*, int32_t, int32_t);
+    void (*sessionFix)(void*);
 };
 static H1Net g_h1n;
 
@@ -148,18 +160,6 @@ static inline uint64_t H1nM() {
     return S ? *(uint64_t*)(S + 0x30) : 0;
 }
 
-// The peer index of a machine; -1 when there is no such machine. The host is peer 0, a guest is
-// peer 1, 2 or 3.
-static inline int32_t H1nPeerOf(int64_t machine) {
-    const uint64_t M = H1nM();
-    if (!M || machine < 0) return -1;
-    const int32_t count = *(int32_t*)(M + H1M_COUNT);
-    if (machine >= count) return -1;
-    const uint64_t rec = *(uint64_t*)(M + H1M_MACHINES);
-    if (!rec) return -1;
-    return *(int32_t*)(rec + (uint64_t)machine * H1M_MACHINE_SIZE + 8);
-}
-
 // Who else takes part: bit p of net.guests is set for every other joined peer.
 static void H1nOthers() {
     g_h1n.peerCount = 0;
@@ -184,14 +184,96 @@ static void H1nOthers() {
             continue;
         }
         g_h1n.net.guests |= (uint8_t)(1u << p);
-        for (int32_t i = 0; i < count && g_h1n.net.role == 0 && g_h1n.peerCount < hq_h1::kPlayers; ++i) {
-            if (i != local && peer[i] == p && (flags[i] & 3) == 3) {
-                g_h1n.peers[g_h1n.peerCount] = p;
-                g_h1n.machines[g_h1n.peerCount] = i;
-                ++g_h1n.peerCount;
-            }
+        // the gate takes the peer itself: M+0x58[peer] is where the engine keeps that peer's record
+        if (g_h1n.net.role == 0 && g_h1n.peerCount < hq_h1::kPlayers) {
+            g_h1n.peers[g_h1n.peerCount] = p;
+            ++g_h1n.peerCount;
         }
     }
+    if (g_h1n.net.role == 0 && g_h1n.peerCount > 0) {
+        // The stock builder (FUN_180ab14e0), the merge and the record queue build nothing unless the
+        // peer DAT_181be96fc names is joined (FUN_180055e70). The stock game keeps "the one client"
+        // there; FUN_180067ab0 fills it with the clientID of the LAST MCC member, which need not be
+        // a peer of this session's join order - point it at a guest that is in
+        const int32_t stock = H1nI32(H1_REMOTE_PEER);
+        const int32_t chan = stock >= 0 && stock < 32 ? *(const int32_t*)(M + H1M_CHAN_OF + (size_t)stock * 4) : -1;
+        if (chan < 0 || chan >= count || peer[chan] != stock || !(flags[chan] & H1M_REMOTE_JOINED))
+            *(int32_t*)H1nAt(H1_REMOTE_PEER) = g_h1n.peers[0];
+    }
+}
+
+// ---- the engine's idea of the session. FUN_180067ab0 stores the role as a boolean (0 host, 1
+// client) and "2 players". The players are made afterwards (FUN_180ac3484): one per count, and the
+// slot whose index is the ROLE is the one the local user gets - on a networked machine every other
+// slot has no user and is driven by the record. The record's action slot p is what peer p sent
+// (the host fills 1..3 from the guests' inputs by peer, each guest reads its own from slot p), so
+// player p has to be peer p: with N players the role must be the local machine's own peer and the
+// count N. What the stock code does with the role agrees: it asks "host?", "client?" or "networked?"
+// everywhere else. The decision alone, for the self-test: false when it cannot be told yet.
+struct H1nStart { int32_t role, players; };
+static inline bool H1nStartValues(int32_t stockRole, int32_t ownPeer, int32_t members, H1nStart* out) {
+    if (stockRole < 0 || members < 2) return false;                 // no networked game, or nobody came
+    int32_t n = members > hq_h1::kPlayers ? hq_h1::kPlayers : members;
+    if (stockRole == 0) {                                            // the host is peer 0, whatever it says
+        out->role = 0;
+        out->players = n;
+        return true;
+    }
+    if (ownPeer < 1 || ownPeer >= hq_h1::kPlayers) return false;     // a guest is never peer 0
+    if (n < ownPeer + 1) n = ownPeer + 1;                            // its player has to exist
+    out->role = ownPeer;
+    out->players = n;
+    return true;
+}
+
+// The peer in the local machine's record; -1 when there is none to read
+static int32_t H1nOwnPeer(uint64_t M) {
+    if (!M) return -1;
+    const int32_t local = *(const int32_t*)(M + H1M_LOCAL), count = *(const int32_t*)(M + H1M_COUNT);
+    const uint8_t* const recs = *(const uint8_t* const*)(M + H1M_MACHINES);
+    if (!recs || local < 0 || local >= count || count > 64) return -1;
+    return *(const int32_t*)(recs + (size_t)local * H1M_MACHINE_SIZE + 8);
+}
+
+static bool H1nFixStartBody() {
+    const int32_t stock = H1nI32(H1_IS_CLIENT);
+    const uint64_t S = H1nU64(H1_SESSION);
+    if (!S || stock < 0) return false;
+    const int32_t members = *(const int32_t*)(S + H1MCC_MEMBER_COUNT);
+    const int32_t own = H1nOwnPeer(*(uint64_t*)(S + 0x30));
+    H1nStart want;
+    if (!H1nStartValues(stock, own, members, &want)) return false;
+    if (H1nI32(H1_IS_CLIENT) == want.role && (H1nI32(H1_PLAYER_COUNT) & 0xFFFF) == (int32_t)(uint16_t)want.players)
+        return false;
+    Log("halo1 net4: session start: role %d -> %d, players %d -> %d (mcc members %d, own peer %d)", stock, want.role,
+        *(const uint16_t*)H1nAt(H1_PLAYER_COUNT), want.players, members, own);
+    *(int32_t*)H1nAt(H1_IS_CLIENT) = want.role;
+    *(uint16_t*)H1nAt(H1_PLAYER_COUNT) = (uint16_t)want.players;
+    return true;
+}
+
+// Engine thread. Idempotent: the session-start hook runs it first, the tick repeats it in case a
+// guest's own peer was not known at that moment (the host's membership message may come later)
+static bool H1nFixStart() {
+    __try {
+        return H1nFixStartBody();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// At FUN_1804150f0, right after FUN_180067ab0's stores: the stock host/client branches above them
+// have run with the boolean (a guest of any peer got the client's path and its profile)
+static void H1nSessionFix(void* p) {
+    if (g_h1n.installed && g_optH1Net) {
+        g_h1n.stage = 0;
+        __try {
+            H1nFixStart();
+        } __except (H1nFilter(GetExceptionInformation())) {
+            H1nFail("session start");
+        }
+    }
+    g_h1n.sessionFix(p);
 }
 
 // Engine thread, from the coop tick: starts the transport with the session, follows the guests.
@@ -273,47 +355,64 @@ static void H1nPrune(void* sink, int32_t ack) {
     }
 }
 
-// The guest a message came from. The dispatcher's second argument should be the sender's machine
-// (the engine passes +0x20 of the delivery record there; "sender machines" in the log shows what
-// really arrives) - with one guest it can only be that guest whatever the value says, and on a
-// guest every skins message is the host's. -1 when it cannot be told.
-static inline int32_t H1nGuestOf(int32_t machine) {
-    int32_t peer = H1nPeerOf(machine);
-    if (peer >= 0 && peer < hq_h1::kPlayers) return peer;
+// The guest a message came from: the dispatcher's second argument, an int in the engine. The stock
+// code never reads it; it is the +0x20 of the delivery record, which the engine fills with the sender
+// channel's +8 - the sender's PEER (the test of 2026-12-24: 1 for every RAW input of the one guest).
+// So it is taken as the peer. With one guest it can only be that guest whatever the value says, and
+// on a guest every skins message is the host's. -1 when it cannot be told.
+static inline int32_t H1nGuestOf(int32_t sender) {
+    if (sender >= 0 && sender < hq_h1::kPlayers) return sender;
     if (g_h1n.peerCount == 1) return g_h1n.peers[0];
     return g_h1n.net.role != 0 ? 0 : -1;
+}
+
+// ---- guest: the stock RAW sender (FUN_180056420) asks the gate for "1 - the peer of the local
+// record": peer 0 = the host for the stock game's one guest (peer 1), but -1 for a guest of peer 2
+// and -2 for one of peer 3 - the gate would look the host up under M+0x58[-1] and the stock code
+// would address the packet as 1 << 31. The hook at the gate's entry hands it peer 0 instead. The
+// decision on its own, for the self-test: `ret` is where the gate was called from.
+static inline int32_t H1nGatePeer(int role, int32_t peer, const void* ret, const void* rawRet) {
+    if (role != 0 && peer != 0 && ret == rawRet) return 0;
+    return peer;
+}
+
+static uint8_t H1nGate(void* M, int32_t peer) {
+    if (g_h1n.net.active) {
+        peer = H1nGatePeer(g_h1n.net.role, peer, (const void*)_ReturnAddress(), (const void*)H1nAt(H1N_GATE_RET_RAW));
+    }
+    return g_h1n.gate(M, peer);
 }
 
 // ---- dispatcher (both roles)
 static int64_t H1nDispatchBody(void* sink, int64_t sender, int32_t ev, int64_t p4, void* holder) {
     hq_h1::Net& n = g_h1n.net;
-    const int32_t machine = (int32_t)sender;        // an int in the engine: the upper half is not its
+    const int32_t peer = (int32_t)sender;         // an int in the engine - the upper half is not its
     if (ev == H1nI32(H1_EV_RAW) || ev == H1nI32(H1_EV_SKINS)) {
-        ++n.stSender[machine < 0 || machine > 2 ? 3 : machine];
+        ++n.stSender[peer < 0 || peer > 2 ? 3 : peer];       // 0, 1, 2, other (see H1nGuestOf)
     }
     if (ev == H1nI32(H1_EV_SKINS)) {
         void* p = H1nPayload(holder);
-        const int32_t peer = H1nGuestOf(machine);
-        if (p && peer >= 0 && peer < hq_h1::kPlayers && peer != n.role) {
-            memcpy(n.skins[peer], p, hq_h1::kSkins);
-            n.skinsHave |= (uint8_t)(1u << peer);
-            n.skinsApplied &= (uint8_t)~(1u << peer);
+        const int32_t from = H1nGuestOf(peer);
+        if (p && from >= 0 && from < hq_h1::kPlayers && from != n.role) {
+            memcpy(n.skins[from], p, hq_h1::kSkins);
+            n.skinsHave |= (uint8_t)(1u << from);
+            n.skinsApplied &= (uint8_t)~(1u << from);
             ++n.stSkins;
         }
         return g_h1n.dispatch(sink, sender, ev, p4, holder);
     }
     if (ev != H1nI32(H1_EV_RAW) || n.role != 0) return g_h1n.dispatch(sink, sender, ev, p4, holder);
     hq_h1::Raw* p = (hq_h1::Raw*)H1nPayload(holder);
-    const int32_t peer = H1nGuestOf(machine);
-    if (!p || peer < 1 || peer >= hq_h1::kPlayers) return g_h1n.dispatch(sink, sender, ev, p4, holder);
-    memcpy(n.raw[peer], p, hq_h1::kRawSize);
-    n.have[peer] = 1;
-    ++n.stRaw[peer];
+    const int32_t from = H1nGuestOf(peer);
+    if (!p || from < 1 || from >= hq_h1::kPlayers) return g_h1n.dispatch(sink, sender, ev, p4, holder);
+    memcpy(n.raw[from], p, hq_h1::kRawSize);
+    n.have[from] = 1;
+    ++n.stRaw[from];
     hq_h1::Unified u;
     hq_h1::Unify(n, u);
     uint8_t* s = (uint8_t*)sink;
-    if (peer != 1) {
-        // the stock code keeps the state of "the" remote (peer 1) only: give it the combined
+    if (from != 1) {
+        // the stock code keeps the state of "the remote" (peer 1) only: give it the combined
         // flags here and prune the queue here
         s[0x68] = u.pause;
         s[0x69] = u.started;
@@ -322,8 +421,11 @@ static int64_t H1nDispatchBody(void* sink, int64_t sender, int32_t ev, int64_t p
     }
     // peer 1: let the stock branch copy its action and prune, with the combined acknowledgement
     const hq_h1::Raw saved = *p;
+    // newer than any number the stock branch has seen: the guest's own, and the one of the last input
+    // it took (the glue's static at sink+0x60 outlives a session; the counter here starts anew)
     if (g_h1n.synthSeq < saved.seq) g_h1n.synthSeq = saved.seq;
-    p->seq = ++g_h1n.synthSeq;              // newer than any the stock branch has seen
+    if (g_h1n.synthSeq < *(const int32_t*)(s + 0x60)) g_h1n.synthSeq = *(const int32_t*)(s + 0x60);
+    p->seq = ++g_h1n.synthSeq;
     p->ack = u.ack;
     p->mask = 0;                            // out-of-order records are dropped when all have them
     const int64_t result = g_h1n.dispatch(sink, sender, ev, p4, holder);
@@ -470,6 +572,7 @@ static int64_t H1nTick() {
     if (!g_h1n.installed || !g_optH1Net) return g_h1n.tick();
     g_h1n.stage = 0;
     __try {
+        H1nFixStart();                // before the transport reads the role: a guest is peer 1, 2 or 3
         H1nRefresh();
         if (g_h1n.net.active) H1nSkins();
     } __except (H1nFilter(GetExceptionInformation())) {
@@ -478,8 +581,9 @@ static int64_t H1nTick() {
     return g_h1n.tick();
 }
 
-// ---- what the resender's gate (FUN_1801d15b0) looks at for a machine: its connection, and the
-// stream the packets of that connection leave and arrive on. Read-only.
+// ---- what the resender's gate (FUN_1801d15b0) looks at for a peer: M+0x58[peer] is its record,
+// the record its connection, and the stream the packets of that connection leave and arrive on.
+// Read-only.
 struct H1nLink {
     int known;                 // 0 when the engine's tables do not say
     int step;                  // ... and where the lookup stopped (kH1nLinkSteps)
@@ -491,16 +595,16 @@ struct H1nLink {
     uint16_t lastTx, lastRx;   // low word of GetTickCount: the last packet sent / received
 };
 static const char* const kH1nLinkSteps[] = {
-    "", "no membership", "no channel for that machine", "no connection record", "no transport channel",
+    "", "no membership", "no record for that peer", "no connection record", "no transport channel",
     "a fault while reading",
 };
 
-static int H1nLinkBody(int32_t machine, H1nLink* out) {
+static int H1nLinkBody(int32_t peer, H1nLink* out) {
     memset(out, 0, sizeof(*out));
     out->stream = -1;
     const uint64_t M = H1nM();
-    if (!M || machine < 0 || machine >= 32) { out->step = 1; return 0; }
-    const int32_t channel = *(const int32_t*)(M + H1M_CHAN_OF + (size_t)machine * 4);
+    if (!M || peer < 0 || peer >= 32) { out->step = 1; return 0; }
+    const int32_t channel = *(const int32_t*)(M + H1M_CHAN_OF + (size_t)peer * 4);
     const uint8_t* const channels = *(const uint8_t* const*)(M + H1M_CHANNELS);
     const uint8_t* const T = *(const uint8_t* const*)(M + H1M_TRANSPORT);
     if (!channels || !T || channel < 0 || channel > 63) { out->step = 2; return 0; }
@@ -531,9 +635,9 @@ static int H1nLinkBody(int32_t machine, H1nLink* out) {
 }
 
 // Any thread (the worker thread reads it for the log): 0 when it cannot be told
-static int H1nLinkRead(int32_t machine, H1nLink* out) {
+static int H1nLinkRead(int32_t peer, H1nLink* out) {
     __try {
-        return H1nLinkBody(machine, out);
+        return H1nLinkBody(peer, out);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         memset(out, 0, sizeof(*out));
         out->stream = -1;
@@ -542,36 +646,12 @@ static int H1nLinkRead(int32_t machine, H1nLink* out) {
     }
 }
 
-// The machine index the log line looks at the link of. Host: the first guest's, the index the stock
-// resender hands the gate (DAT_181be96fc, the remote machine). Guest: what the stock RAW sender
-// (FUN_180056420) hands the gate - 1 minus the peer in the local machine's record. v0.14-h1.5 took
-// M+0x34 ("the host machine") on a guest, and every guest line of the test of 2026-12-24 said "unknown"
-static int H1nLinkMachineBody() {
-    if (g_h1n.net.role == 0) return g_h1n.peerCount > 0 ? g_h1n.machines[0] : -1;
-    const uint64_t M = H1nM();
-    if (!M) return -1;
-    const int32_t local = *(const int32_t*)(M + H1M_LOCAL);
-    const uint8_t* const records = *(const uint8_t* const*)(M + H1M_CHANNELS);
-    if (!records || local < 0 || local > 63) return -1;
-    const int stock = 1 - *(const int32_t*)(records + (size_t)local * H1M_MACHINE_SIZE + 8);
-    if (stock >= 0 && stock < 32) return stock;
-    // the stock formula is for the one guest (peer 1); with more, the host is the record of peer 0
-    // that owns a connection
-    const int32_t count = *(const int32_t*)(M + H1M_COUNT);
-    for (int32_t i = 0; i < count && i < 32; ++i) {
-        const int32_t chan = *(const int32_t*)(M + H1M_CHAN_OF + (size_t)i * 4);
-        if (chan < 0 || chan > 63) continue;
-        const uint8_t* const r = records + (size_t)chan * H1M_MACHINE_SIZE;
-        if (*(const int32_t*)(r + 8) == 0 && *(const int32_t*)(r + H1C_CONN) >= 0) return i;
-    }
-    return -1;
-}
-static int H1nLinkMachine() {
-    __try {
-        return H1nLinkMachineBody();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return -1;
-    }
+// The peer the log line looks at the link of: the host's first guest; on a guest the host, peer 0 -
+// the index the stock RAW sender (FUN_180056420) means with "1 minus the peer of the local record"
+// and v0.14-h1.5 looked up through M+0x34 ("the host machine"), which made every guest line of the
+// test of 2026-12-24 say "unknown"
+static int H1nLinkPeer() {
+    return g_h1n.net.role != 0 ? 0 : g_h1n.peerCount > 0 ? g_h1n.peers[0] : -1;
 }
 
 // ---- host: the resender, one guest at a time
@@ -612,13 +692,14 @@ static uint8_t H1nResendBody() {
         }
         // What the gate will see, for the log: it says nothing when it refuses
         H1nLink link;
-        const int why = !H1nLinkRead(g_h1n.machines[i], &link) ? 3
+        const int why = !H1nLinkRead(p, &link) ? 3
                        : !(link.connFlags & 1) || link.connState != 2 ? 1
                        : link.window >= 0x20 ? 2 : 0;
         g_h1n.stage = 3;
-        // the answer is in the low byte alone (see H1Net): a closed gate ends this guest's pass, and
-        // what the plan had as never sent stays that way
-        if (!g_h1n.gate((void*)M, g_h1n.machines[i])) {
+        g_h1n.stageIndex = p;
+        // the gate takes the PEER (M+0x58[peer] is its record), and answers in the low byte alone (see
+        // H1Net): a closed gate ends this guest's pass, and what the plan had as never sent stays so
+        if (!g_h1n.gate((void*)M, p)) {
             if (why == 1) ++n.stGateConn;
             else if (why == 2) ++n.stGateWin;
             else ++n.stGateNo;
@@ -715,6 +796,13 @@ static void H1InstallNet(uint8_t* base) {
             (unsigned)diff->rva);
         return;
     }
+    // the calls the send wrapper and the gate hook are told apart by (kH1Calls)
+    const H1Call* call = H1CallDiff(base);
+    if (call) {
+        Log("halo1 net4: NOT installed - \"%s\" is not where this build has it (halo1+%x)", call->what,
+            (unsigned)call->call);
+        return;
+    }
     for (int i = 0; i < 3; ++i) {
         // every glue event type must hand out its storage through the trivial getter
         const uint32_t type = i == 0 ? H1N_TYPE_REC : (i == 1 ? H1N_TYPE_RAW : H1N_TYPE_SKINS);
@@ -748,6 +836,8 @@ static void H1InstallNet(uint8_t* base) {
     hooks[H1NH_SEND] = (void*)H1nSend;           origs[H1NH_SEND] = (void**)&g_h1n.send;
     hooks[H1NH_RESEND] = (void*)H1nResend;       origs[H1NH_RESEND] = (void**)&g_h1n.resend;
     hooks[H1NH_MERGE] = stub;                    origs[H1NH_MERGE] = NULL;     // the stub never calls it
+    hooks[H1NH_GATE] = (void*)H1nGate;           origs[H1NH_GATE] = (void**)&g_h1n.gate;
+    hooks[H1NH_SESSION] = (void*)H1nSessionFix;  origs[H1NH_SESSION] = (void**)&g_h1n.sessionFix;
     bool ok = true;
     for (size_t i = 0; i < H1N_HOOK_COUNT; ++i) {
         const H1nHook& h = kH1nHooks[i];
@@ -757,6 +847,19 @@ static void H1InstallNet(uint8_t* base) {
     if (!ok) {
         g_h1n.net.active = 0;
         Log("halo1 net4: NOT installed - one of the hooks did not go in; halo1.dll is not touched further");
+    }
+}
+
+// Any thread: the engine's table at DAT_182ea2d90; 0 when it cannot be read
+static int H1nUserTable(int32_t out[8]) {
+    __try {
+        const uint8_t* const u = *(uint8_t* const*)H1nAt(H1_USER_GLOBALS);
+        if (!u) return 0;
+        for (int p = 0; p < 4; ++p) out[p] = *(const int32_t*)(u + H1_USER_PLAYER + (size_t)p * 4);
+        for (int k = 0; k < 4; ++k) out[4 + k] = *(const int32_t*)(u + H1_PLAYER_OF_USER + (size_t)k * 4);
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
     }
 }
 
@@ -777,19 +880,17 @@ static void H1NetLog(uint32_t nowMs) {
     if (wasActive && nowMs - lastMs < 100) return;
     wasActive = 1;
     lastMs = nowMs;
-    const int32_t machine = H1nLinkMachine();
+    const int32_t peer = H1nLinkPeer();
     H1nLink link;
-    H1nLinkRead(machine, &link);
+    H1nLinkRead(peer, &link);
     const uint16_t now = (uint16_t)GetTickCount();
     const int txAge = link.known ? (int)(int16_t)(uint16_t)(now - link.lastTx) : -1;
     const int rxAge = link.known ? (int)(int16_t)(uint16_t)(now - link.lastRx) : -1;
-    // on a guest the engine addresses the link to the host by another index than the membership line
-    // calls the host's machine, so the two are not confused in the log
     char linkText[128];
     if (n.role == 0) {
-        sprintf_s(linkText, "link to machine %d: ", machine);
+        sprintf_s(linkText, "link to peer %d: ", peer);
     } else {
-        sprintf_s(linkText, "link to the host (index %d): ", machine);
+        sprintf_s(linkText, "link to the host (peer %d): ", peer);
     }
     if (link.known) {
         strcat_s(linkText, "known");
@@ -802,10 +903,20 @@ static void H1NetLog(uint32_t nowMs) {
     Log("halo1 net4: %s, others %x | raw inputs %u/%u/%u, records sent %u/%u/%u, next %d/%d/%d | extended %u,"
         " decoded %u, merged %u, pruned %u | skins have %x, applied %x | gates ok %u (refused: connection %u,"
         " window %u, other %u) | %s, state %d, window %d, last packet sent %d ms ago,"
-        " received %d ms ago | sender machines %u/%u/%u/%u",
+        " received %d ms ago | sender peers %u/%u/%u/%u",
         n.role == 0 ? "host" : "guest", (unsigned)n.guests, n.stRaw[1], n.stRaw[2], n.stRaw[3], n.stSent[1],
         n.stSent[2], n.stSent[3], n.nextSend[1], n.nextSend[2], n.nextSend[3], n.stEnc, n.stDec, n.stMerged,
         n.stPruned, (unsigned)n.skinsHave, (unsigned)n.skinsApplied, n.stGateOk, n.stGateConn, n.stGateWin,
         n.stGateNo, linkText, link.connState, link.window, txAge, rxAge,
         n.stSender[0], n.stSender[1], n.stSender[2], n.stSender[3]);
+    // the engine's own table of players and users, a line whenever it changes: once the level has
+    // made the players, the local user has to be player p = its peer (the others have no user here)
+    static int32_t table[8];                   // this thread only
+    int32_t tableNow[8];
+    if (H1nUserTable(tableNow) && memcmp(tableNow, table, sizeof(tableNow)) != 0) {
+        memcpy(table, tableNow, sizeof(tableNow));
+        Log("halo1 net4: engine table: player -> user %d/%d/%d/%d, user -> player %d/%d/%d/%d", tableNow[0],
+            tableNow[1], tableNow[2], tableNow[3], tableNow[4], tableNow[5], tableNow[6], tableNow[7]);
+    }
 }
+
