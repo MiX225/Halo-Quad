@@ -27,6 +27,9 @@
 //   engine session start: after the stock setup the engine simulates as many players as MCC brought
 //         (stock: 2) and the role is the local machine's own peer (stock: a boolean) - which is
 //         what makes the local user player p = peer p (H1nStartValues)
+//   engine matchmake: the game starts when the session knows every player MCC put in it (stock: as
+//         soon as two), with the stock 20 s limit; six more hooks only write the launch into the log
+//         (kH1nTrace): what MCC tells the engine, when a machine is in, the session before the start
 //
 // Indices: the engine's gate, its table M+0x58 and the dispatcher's sender argument all speak of
 // PEERS (the host is 0, guests 1..3 as the host numbered them at join), not of the membership's
@@ -80,6 +83,24 @@ struct H1Net {
     void (*flush)(void*);
     void (*erase)(void*, int32_t, int32_t);
     void (*sessionFix)(void*);
+    void (*matchmake)(void*, void*, void*, void*, void*);   // FUN_180065f70: ExternalPerformMatchmake
+    // the launch trace (kH1nTrace): traced = how many of its hooks are in
+    int traced;
+    void (*mccEvent)(void*, int32_t, void*);
+    void (*accept)(void*, int32_t, void*);
+    void (*squad)(void*, void*, void*, void*, int32_t*);
+    void (*join)(void*, void*, void*);
+    void (*host)(void*, void*, void*, void*);
+    void (*announce)(void*, void*);
+    // what the trace last wrote down (the engine thread writes it, the worker thread only reads)
+    int32_t threshold;          // the "at least N players" of the game start (0 = the hook has not run)
+    int32_t established;        // the last count of players in the game (-1 = none)
+    int32_t announced;          // ... and of players the session knew when it last announced (-1 = none)
+    int matchmakes;             // calls of FUN_180065f70 since halo1.dll was loaded
+    int lastEvent;              // the last MCC event code (-1 = none)
+    uint32_t lastEventMs;       // GetTickCount of the last event line
+    uint32_t eventSeen[8];      // engine thread only: a bit per MCC event code that was logged
+    uint64_t startedSession;    // the session whose game start was logged
 };
 static H1Net g_h1n;
 
@@ -268,12 +289,271 @@ static void H1nSessionFix(void* p) {
     if (g_h1n.installed && g_optH1Net) {
         g_h1n.stage = 0;
         __try {
+            const uint64_t S = H1nU64(H1_SESSION);
+            if (S && S != g_h1n.startedSession) {
+                g_h1n.startedSession = S;
+                Log("halo1 launch: the game starts: stock role %d, players %d, players the session knows %d, own"
+                    " peer %d, mcc players %d, start at %d",
+                    H1nI32(H1_IS_CLIENT), H1nI32(H1_PLAYER_COUNT) & 0xFFFF,
+                    *(const int32_t*)(S + H1MCC_MEMBER_COUNT), H1nOwnPeer(*(uint64_t*)(S + 0x30)),
+                    H1nI32(H1_PARAMS + H1P_PLAYERS), g_h1n.threshold);
+            }
             H1nFixStart();
         } __except (H1nFilter(GetExceptionInformation())) {
             H1nFail("session start");
         }
     }
     g_h1n.sessionFix(p);
+}
+
+// ---- the start of the game (v0.14-h1.8). FUN_180065f70 - the script's ExternalPerformMatchmake -
+// polls the session for at most 20 s and starts the game as soon as the session knows two players
+// (S+0x128): one entry goes in for every peer whose record is joined. The stock game has nobody
+// else to wait for. The first test with three (2026-12-25) had the host start with the one guest
+// that had connected while the second was still joining, and the third machine's engine never
+// started its own game. The hook at FUN_180065f70 puts MCC's player count in place of the 2 before
+// the stock code runs; after the stock 20 s the game starts anyway, with whoever is in.
+// The threshold alone, for the self-test.
+static inline int32_t H1nStartThreshold(int32_t mccPlayers) {
+    if (mccPlayers < 2) return 2;                       // MCC said nothing usable: the stock rule
+    return mccPlayers > hq_h1::kPlayers ? hq_h1::kPlayers : mccPlayers;
+}
+
+// Engine thread. One byte of the engine's code: its pages are executable only.
+static bool H1nWriteCode(uint8_t* at, uint8_t value) {
+    DWORD old;
+    if (!VirtualProtect(at, 1, PAGE_EXECUTE_READWRITE, &old)) return false;
+    *at = value;
+    FlushInstructionCache(GetCurrentProcess(), at, 1);
+    VirtualProtect(at, 1, old, &old);
+    return true;
+}
+
+static void H1nSetThreshold() {
+    const int32_t mcc = H1nI32(H1_PARAMS + H1P_PLAYERS);
+    const int32_t want = H1nStartThreshold(mcc);
+    uint8_t* const at = H1nAt(H1N_START_COUNT);
+    if (g_h1n.threshold == want && *at == (uint8_t)want) return;
+    if (!H1nWriteCode(at, (uint8_t)want)) {
+        if (g_h1n.threshold != -1)
+            Log("halo1 net4: the start threshold could not be written (error %lu) - the stock rule stays: the game"
+                " starts at two players", GetLastError());
+        g_h1n.threshold = -1;
+        return;
+    }
+    g_h1n.threshold = want;
+    Log("halo1 net4: the game starts when the session knows %d players (mcc put %d in; the stock game: 2)", want, mcc);
+}
+
+// What the engine has where in the launch. Read-only, any thread.
+struct H1nLaunch {
+    int32_t state, ageMs;      // the launch state machine and how long it is in that state
+    int32_t mccPlayers, entries, ownId, network;
+    uint64_t session;
+    int pre;                   // the session was found through the MCC binding: FUN_180067ab0 has not
+                               //   published it yet, i.e. the game has not started
+    int32_t known;             // players the session knows (S+0x128), -1 without a session
+    int32_t machines, local, host, gameState, started;
+    uint32_t flags[4];         // the first four machine records of the membership
+    int32_t peer[4];
+};
+
+static int H1nLaunchBody(H1nLaunch* o) {
+    memset(o, 0, sizeof(*o));
+    for (int i = 0; i < 4; ++i) o->peer[i] = -1;
+    o->known = -1;
+    o->state = H1nI32(H1_LAUNCH_STATE);
+    o->ageMs = (int32_t)(GetTickCount() - (uint32_t)H1nI32(H1_LAUNCH_TIMER));
+    o->mccPlayers = H1nI32(H1_PARAMS + H1P_PLAYERS);
+    o->entries = H1nI32(H1_PARAMS + H1P_ENTRY_COUNT);
+    o->ownId = H1nI32(H1_PARAMS + H1P_LOCAL_ID);
+    o->network = (H1nI32(H1_PARAMS) & 8) != 0;
+    o->gameState = H1nI32(H1_GAME_STATE);
+    o->started = *H1nAt(H1_START_FLAG);
+    uint64_t S = H1nU64(H1_SESSION);
+    if (!S) {
+        // DAT_182e3ce50: +0x10 an array of sessions, +0x18 their count; the first is the one the
+        // game uses (checked in FUN_180067ab0)
+        const uint64_t A = H1nU64(H1_MCC_SESSION);
+        if (A && *(const int32_t*)(A + 0x18) > 0) {
+            const uint64_t list = *(const uint64_t*)(A + 0x10);
+            if (list) {
+                S = *(const uint64_t*)list;
+                o->pre = S != 0;
+            }
+        }
+    }
+    o->session = S;
+    if (!S) return 1;
+    o->known = *(const int32_t*)(S + H1MCC_MEMBER_COUNT);
+    const uint64_t M = *(const uint64_t*)(S + 0x30);
+    if (!M) return 1;
+    o->local = *(const int32_t*)(M + H1M_LOCAL);
+    o->host = *(const int32_t*)(M + H1M_HOST);
+    const int32_t count = *(const int32_t*)(M + H1M_COUNT);
+    const uint64_t recs = *(const uint64_t*)(M + H1M_MACHINES);
+    if (!recs || count < 0 || count > 64) return 1;
+    o->machines = count;
+    for (int i = 0; i < count && i < 4; ++i) {
+        const uint8_t* const r = (const uint8_t*)recs + (uint64_t)i * H1M_MACHINE_SIZE;
+        o->flags[i] = *(const uint32_t*)r;
+        o->peer[i] = *(const int32_t*)(r + 8);
+    }
+    return 1;
+}
+
+// Any thread: 0 when the engine's state cannot be read
+static int H1nLaunchRead(H1nLaunch* o) {
+    __try {
+        return H1nLaunchBody(o);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        memset(o, 0, sizeof(*o));
+        o->known = -1;
+        return 0;
+    }
+}
+
+static void H1nLaunchText(const H1nLaunch* L, char* out, size_t cch) {
+    char session[224] = "no session";
+    if (L->session) {
+        _snprintf_s(session, sizeof(session), _TRUNCATE,
+                    "%s %llx: players known %d, machines %d (flags %x/%x/%x/%x, peers %d/%d/%d/%d), local %d,"
+                    " host %d",
+                    L->pre ? "the session before the start" : "session", (unsigned long long)L->session, L->known,
+                    L->machines, (unsigned)L->flags[0], (unsigned)L->flags[1], (unsigned)L->flags[2],
+                    (unsigned)L->flags[3], L->peer[0], L->peer[1], L->peer[2], L->peer[3], L->local, L->host);
+    }
+    _snprintf_s(out, cch, _TRUNCATE,
+                "launch state %d for %d s, mcc players %d (entries %d, own id %d, %s), %s, game state %d, started"
+                " %d; matchmake called %d times, start at %d players, players in the game %d",
+                L->state, L->ageMs > 0 ? L->ageMs / 1000 : L->ageMs, L->mccPlayers, L->entries, L->ownId,
+                L->network ? "with other machines" : "alone", session, L->gameState, L->started,
+                g_h1n.matchmakes, g_h1n.threshold, g_h1n.established);
+}
+
+// Engine thread, from the trace hooks: one line about the launch after `what`
+static void H1nTraceLine(const char* what) {
+    H1nLaunch L;
+    char text[512];
+    if (!H1nLaunchRead(&L)) {
+        Log("halo1 launch: %s - the engine's state could not be read", what);
+        return;
+    }
+    H1nLaunchText(&L, text, sizeof(text));
+    Log("halo1 launch: %s: %s", what, text);
+}
+
+// FUN_180065f70(this, the map's holder, ?, ?, ?) - five arguments, the fifth on the stack
+static void H1nMatchmake(void* self, void* a, void* b, void* c, void* d) {
+    if (g_h1n.installed && g_optH1Net) {
+        ++g_h1n.matchmakes;
+        __try {
+            H1nSetThreshold();
+            H1nTraceLine("the script starts the match");
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    g_h1n.matchmake(self, a, b, c, d);
+}
+
+// ---- the launch trace: six hooks that write lines and always call the stock code (kH1nTrace)
+static void H1nMccEvent(void* self, int32_t code, void* arg) {
+    if (g_h1n.installed && code >= 0 && code < 256) {
+        const uint32_t now = GetTickCount();
+        const uint32_t bit = 1u << (code & 31);
+        // the first time a code comes in this load of halo1.dll, then at most a line a second
+        if (!(g_h1n.eventSeen[code >> 5] & bit) || now - g_h1n.lastEventMs >= 1000) {
+            g_h1n.eventSeen[code >> 5] |= bit;
+            g_h1n.lastEventMs = now;
+            g_h1n.lastEvent = code;
+            Log("halo1 launch: mcc event %d%s", code, arg ? ", with an argument" : "");
+        }
+    }
+    g_h1n.mccEvent(self, code, arg);
+}
+
+// {+0 int* entries of {record, peer}, +8 count, +0x10 the joiner's peer}
+static void H1nAccept(void* M, int32_t hostMachine, void* list) {
+    if (g_h1n.installed) {
+        __try {
+            const uint8_t* const l = (const uint8_t*)list;
+            const int32_t count = l ? *(const int32_t*)(l + 8) : -1;
+            const int32_t peer = l ? *(const int32_t*)(l + 0x10) : -1;
+            const int32_t* const e = l ? (const int32_t*)*(const uint64_t*)l : NULL;
+            char pairs[112] = "";
+            size_t used = 0;
+            for (int i = 0; e && count > 0 && i < count && i < 4; ++i) {
+                const int n = _snprintf_s(pairs + used, sizeof(pairs) - used, _TRUNCATE, "%s%d/%d", i ? " " : "",
+                                          e[2 * i], e[2 * i + 1]);
+                if (n > 0) used += (size_t)n;
+            }
+            Log("halo1 launch: a machine is in: host machine %d, the joiner is peer %d, a list of %d (record/peer): %s",
+                hostMachine, peer, count, pairs);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    g_h1n.accept(M, hostMachine, list);
+}
+
+static void H1nSquad(void* a, void* b, void* c, void* d, int32_t* out) {
+    g_h1n.squad(a, b, c, d, out);
+    if (!g_h1n.installed || a || b || c || d || !out) return;       // only the launch state's question
+    int32_t value;
+    __try {
+        value = *out;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+    if (value == g_h1n.established) return;
+    g_h1n.established = value;
+    Log("halo1 launch: players in the game: %d", value);
+}
+
+static int32_t H1nListCount(void* list) {          // {int count; ...}: -1 when it cannot be read
+    __try {
+        return list ? *(const int32_t*)list : -1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+static void H1nJoin(void* self, void* a, void* list) {
+    if (g_h1n.installed)
+        Log("halo1 launch: the session joins a server here (%d entries from mcc)", H1nListCount(list));
+    g_h1n.join(self, a, list);
+}
+
+static void H1nHost(void* self, void* name, void* list, void* d) {
+    if (g_h1n.installed)
+        Log("halo1 launch: the session is made here, the host (%d entries from mcc)", H1nListCount(list));
+    g_h1n.host(self, name, list, d);
+}
+
+static void H1nAnnounce(void* self, void* session) {
+    if (g_h1n.installed) {
+        int32_t known = -1;
+        __try {
+            known = session ? *(const int32_t*)((const uint8_t*)session + H1MCC_MEMBER_COUNT) : -1;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            known = -1;
+        }
+        if (known != g_h1n.announced) {
+            g_h1n.announced = known;
+            Log("halo1 launch: the session announces itself: players known %d", known);
+        }
+    }
+    g_h1n.announce(self, session);
+}
+
+// The worker thread, for the log: once a second from the moment MCC's parameters say a game is
+// coming until the transport takes over - on a machine whose game never starts, until the end
+static void H1nLaunchLog(uint32_t nowMs) {
+    static uint32_t lastMs;                   // this thread only
+    if (nowMs - lastMs < 1000) return;
+    lastMs = nowMs;
+    H1nLaunch L;
+    if (!H1nLaunchRead(&L) || L.mccPlayers <= 0) return;
+    char text[512];
+    H1nLaunchText(&L, text, sizeof(text));
+    Log("halo1 launch: %s", text);
 }
 
 // Engine thread, from the coop tick: starts the transport with the session, follows the guests.
@@ -838,6 +1118,7 @@ static void H1InstallNet(uint8_t* base) {
     hooks[H1NH_MERGE] = stub;                    origs[H1NH_MERGE] = NULL;     // the stub never calls it
     hooks[H1NH_GATE] = (void*)H1nGate;           origs[H1NH_GATE] = (void**)&g_h1n.gate;
     hooks[H1NH_SESSION] = (void*)H1nSessionFix;  origs[H1NH_SESSION] = (void**)&g_h1n.sessionFix;
+    hooks[H1NH_MATCHMAKE] = (void*)H1nMatchmake; origs[H1NH_MATCHMAKE] = (void**)&g_h1n.matchmake;
     bool ok = true;
     for (size_t i = 0; i < H1N_HOOK_COUNT; ++i) {
         const H1nHook& h = kH1nHooks[i];
@@ -847,6 +1128,20 @@ static void H1InstallNet(uint8_t* base) {
     if (!ok) {
         g_h1n.net.active = 0;
         Log("halo1 net4: NOT installed - one of the hooks did not go in; halo1.dll is not touched further");
+        return;
+    }
+    // the launch trace: each hook on its own - one that does not go in costs its lines and nothing else
+    void* trace[H1N_TRACE_COUNT];
+    void** traceOrig[H1N_TRACE_COUNT];
+    trace[H1NH_MCC_EVENT] = (void*)H1nMccEvent;   traceOrig[H1NH_MCC_EVENT] = (void**)&g_h1n.mccEvent;
+    trace[H1NH_ACCEPT] = (void*)H1nAccept;         traceOrig[H1NH_ACCEPT] = (void**)&g_h1n.accept;
+    trace[H1NH_SQUAD] = (void*)H1nSquad;           traceOrig[H1NH_SQUAD] = (void**)&g_h1n.squad;
+    trace[H1NH_JOIN] = (void*)H1nJoin;             traceOrig[H1NH_JOIN] = (void**)&g_h1n.join;
+    trace[H1NH_HOST] = (void*)H1nHost;             traceOrig[H1NH_HOST] = (void**)&g_h1n.host;
+    trace[H1NH_ANNOUNCE] = (void*)H1nAnnounce;     traceOrig[H1NH_ANNOUNCE] = (void**)&g_h1n.announce;
+    for (size_t i = 0; i < H1N_TRACE_COUNT; ++i) {
+        const H1nTrace& t = kH1nTrace[i];
+        if (HqHookInstall(base + t.rva, t.n, t.bytes, trace[i], traceOrig[i], t.what)) ++g_h1n.traced;
     }
 }
 
@@ -872,9 +1167,11 @@ static void H1NetLog(uint32_t nowMs) {
     static int wasActive;
     if (!n.active) {
         wasActive = 0;
-        if (g_h1n.reported) return;
-        g_h1n.reported = 1;
-        Log("halo1 net4: hooks installed, waiting for a coop session");
+        if (!g_h1n.reported) {
+            g_h1n.reported = 1;
+            Log("halo1 net4: hooks installed, waiting for a coop session");
+        }
+        H1nLaunchLog(nowMs);                  // what the engine does up to the game (the launch trace)
         return;
     }
     if (wasActive && nowMs - lastMs < 100) return;

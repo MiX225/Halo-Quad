@@ -89,6 +89,28 @@ default, and the Halo 2 behaviour is that of v0.14 beta.
   player/user table when it changes. The self-test plays every game in two layouts of the records
   (record = peer, and as the engine does it) and fails with the record index put back, the old
   boolean role, the untouched stock peer or a moved jump.
+- Build v0.14-h1.8: after the first test with three players (v0.14-h1.7, 2026-12-25: two runs, the
+  user hosting). The lobby took the third player and the loading screen showed three on every
+  machine, the transport ran clean between the host and guest 1 - and guest 2 never got into the
+  game: its engine connected to the host (the host's membership showed the third machine joined
+  1-2.4 s after the host's game began) but never started a game of its own; the screen stayed at the
+  end of the loading with the menu's sounds. When the host left, every machine hung until the
+  process was killed. Found in the engine: FUN_180065f70 (the script's ExternalPerformMatchmake)
+  polls the session for at most 20 s, puts a player in for every peer whose record is joined, and
+  starts the game as soon as the session knows two (`cmp dword [rdi+128h],2; jge`) - the stock game
+  has nobody else to wait for. So the host began with the one guest that had connected, and the
+  second joined a game that was running. (1) A hook at FUN_180065f70 writes MCC's player count (the
+  launch parameters' +0xE8, 2..4) in place of the 2 before the stock code runs; the stock 20 s limit
+  stays. (2) The log gets the launch: a line a second from the moment MCC's parameters say a game is
+  coming (the engine's launch state machine, MCC's player count, the session as the MCC binding
+  knows it before the game start, the machines and their peers), and six trace hooks that only write
+  lines - MCC's events, a machine accepted, the count of players in the game, the session made or
+  joined, its announcements. Not yet known: whether the third machine's engine starts its game once
+  the host waits, and whether MCC passes three players to the Halo CE engine at all (the line says);
+  the hang at leaving is assumed to follow from the third engine never starting. The self-test checks
+  the threshold, the byte the hook writes (and writes again when the engine's code is fresh), the
+  launch line with the session found through the binding, and every trace hook's line; it fails with
+  the threshold fixed at two, the write left out, the binding lookup disabled or a trace hook muted.
 - Build v0.14-h1.2: logging only, after the first two-player test. The membership of the engine
   session is now read through the pointer at session+0x30 (the first build read it inline and
   logged garbage), the members of MCC's session come from the engine session itself, and the

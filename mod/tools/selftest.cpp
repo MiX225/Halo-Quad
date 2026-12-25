@@ -125,6 +125,8 @@ static struct {
     int sentCount, built, dispatched, pops, ticks, flushes, gates, gateOpen, lastGate, badToken, tickFlag;
     int gatePeers[64];                     // every peer the mock gate was asked for, in order
     int fixCalls;                         // the stock FUN_1804150f0 ran
+    int matchmakes, mccEvents, accepts, squads, joins, hosts, announces;   // the launch trace's stock functions ran
+    int inGame;                          // what the mock count of players in the game answers
 } g_m;
 
 static void MockErase(void* queue, int32_t index, int32_t n) {     // FUN_180058ca0(queue, index, n)
@@ -228,6 +230,16 @@ static int64_t MockGate(void*, int32_t peer) {
     return 0x1234567800ll | (g_m.gateOpen ? 1 : 0);
 }
 static void MockSessionFix(void*) { ++g_m.fixCalls; }              // FUN_1804150f0
+static void MockMatchmake(void*, void*, void*, void*, void*) { ++g_m.matchmakes; }   // FUN_180065f70
+static void MockMccEvent(void*, int32_t, void*) { ++g_m.mccEvents; }                // FUN_180093ce0
+static void MockAccept(void*, int32_t, void*) { ++g_m.accepts; }                    // FUN_1801d33b0
+static void MockSquad(void*, void*, void*, void*, int32_t* out) {                   // FUN_180be9448
+    ++g_m.squads;
+    if (out) *out = g_m.inGame;
+}
+static void MockJoin(void*, void*, void*) { ++g_m.joins; }                          // FUN_180226be0
+static void MockHost(void*, void*, void*, void*) { ++g_m.hosts; }                   // FUN_180226fd0
+static void MockAnnounce(void*, void*) { ++g_m.announces; }                         // FUN_180227ed0
 static void MockFlush(void*) { ++g_m.flushes; }
 static void MockBitsWrite(void* bits, uint32_t value, uint32_t count) { ((H1TBits*)bits)->Put(value, BitsOf(count)); }
 static void MockBitsRead(void* bits, uint32_t* out, uint32_t count) { *out = ((H1TBits*)bits)->Get(BitsOf(count)); }
@@ -455,7 +467,8 @@ static int TestH1Glue(const wchar_t* path) {
         }
     }
 
-    // 2. the installer, for real: every signature row, the three type objects, eleven hooks
+    // 2. the installer, for real: every signature row, the three type objects, twelve hooks and the
+    //    six of the launch trace
     void (*savedHookLog)(const char*, ...) = HqHookLog;
     HqHookLog = Log;
     g_h1LogCount = 0;
@@ -468,15 +481,22 @@ static int TestH1Glue(const wchar_t* path) {
     g_optH1Net = 1;
     H1InstallNet(img);
     const int installed = H1Logged("installed at");
-    if (!g_h1n.installed || installed != (int)H1N_HOOK_COUNT || g_h1LogCount != installed) {
-        printf("FAIL installer: installed = %d, %d hook lines of %d, %d lines in all\n", g_h1n.installed, installed,
-               (int)H1N_HOOK_COUNT, g_h1LogCount);
+    const int wantHooks = (int)H1N_HOOK_COUNT + (int)H1N_TRACE_COUNT;
+    if (!g_h1n.installed || g_h1n.traced != (int)H1N_TRACE_COUNT || installed != wantHooks || g_h1LogCount != wantHooks) {
+        printf("FAIL installer: installed = %d, %d of %d trace hooks, %d hook lines of %d, %d lines in all\n",
+               g_h1n.installed, g_h1n.traced, (int)H1N_TRACE_COUNT, installed, wantHooks, g_h1LogCount);
         for (int i = 0; i < g_h1LogCount; ++i) printf("   %s\n", g_h1Log[i]);
         ++fails;
     }
     for (size_t i = 0; i < H1N_HOOK_COUNT; ++i) {
         if (*(uint8_t*)(img + kH1nHooks[i].rva) != 0xE9) {
             printf("FAIL installer: %s has no jump\n", kH1nHooks[i].what);
+            ++fails;
+        }
+    }
+    for (size_t i = 0; i < H1N_TRACE_COUNT; ++i) {
+        if (*(uint8_t*)(img + kH1nTrace[i].rva) != 0xE9) {
+            printf("FAIL installer: %s has no jump\n", kH1nTrace[i].what);
             ++fails;
         }
     }
@@ -505,6 +525,13 @@ static int TestH1Glue(const wchar_t* path) {
     g_h1n.flush = MockFlush;
     g_h1n.erase = MockErase;
     g_h1n.sessionFix = MockSessionFix;
+    g_h1n.matchmake = MockMatchmake;
+    g_h1n.mccEvent = MockMccEvent;
+    g_h1n.accept = MockAccept;
+    g_h1n.squad = MockSquad;
+    g_h1n.join = MockJoin;
+    g_h1n.host = MockHost;
+    g_h1n.announce = MockAnnounce;
     // the record type's storage comes from the mock (the engine's allocator is not running)
     void** recVtable = *(void***)(img + H1N_TYPE_REC);
     recVtable[0] = (void*)MockCreate;
@@ -950,14 +977,15 @@ static int TestH1Glue(const wchar_t* path) {
         g_m.fixCalls = 0;
         sessionFix((void*)(uintptr_t)0x1234);
         if (g_m.fixCalls != 1 || H1nI32(H1_IS_CLIENT) != 2 || *(uint16_t*)H1nAt(H1_PLAYER_COUNT) != 3 ||
-            H1Logged("session start: role 1 -> 2, players 2 -> 3 (mcc members 3, own peer 2)") != 1 || g_h1LogCount != 1) {
-            printf("  FAIL session start hook: stock function ran %d times, role %d, players %d, %d lines\n", g_m.fixCalls,
+            H1Logged("session start: role 1 -> 2, players 2 -> 3 (mcc members 3, own peer 2)") != 1 || g_h1LogCount != 2 ||
+            H1Logged("the game starts: stock role 1, players 2, players the session knows 3, own peer 2, mcc players 0, start at 0") != 1) {
+            printf("  FAIL session start hook: stock function ran %d times, role %d, players %d, %d lines (want 2)\n", g_m.fixCalls,
                    H1nI32(H1_IS_CLIENT), *(uint16_t*)H1nAt(H1_PLAYER_COUNT), g_h1LogCount);
             for (int i = 0; i < g_h1LogCount; ++i) printf("   %s\n", g_h1Log[i]);
             ++fails;
         }
         sessionFix(NULL);                                             // the tick repeats it: nothing is left
-        if (g_m.fixCalls != 2 || g_h1LogCount != 1 || H1nI32(H1_IS_CLIENT) != 2) {
+        if (g_m.fixCalls != 2 || g_h1LogCount != 2 || H1nI32(H1_IS_CLIENT) != 2) {
             printf("  FAIL session start hook: the second call changed something (%d lines)\n", g_h1LogCount);
             ++fails;
         }
@@ -1022,6 +1050,185 @@ static int TestH1Glue(const wchar_t* path) {
             ++fails;
         }
         *(void**)(img + H1_USER_GLOBALS) = NULL;
+    }
+
+    // ---- v0.14-h1.8: the game waits for every player MCC put in it, and the launch trace. The first
+    // test with three (2026-12-25): the host started with the one guest that had connected while the
+    // second was still joining - FUN_180065f70 starts the game at two players known to the session
+    {
+        struct { int32_t mcc, want; } thresholds[] = {
+            {-1, 2}, {0, 2}, {1, 2},                 // nothing usable from MCC: the stock rule
+            {2, 2},                                  // two players: as the stock game
+            {3, 3}, {4, 4},                          // three, four
+            {5, 4}, {16, 4},                         // never more than the engine's slots
+        };
+        for (const auto& t : thresholds) {
+            const int32_t got = H1nStartThreshold(t.mcc);
+            if (got != t.want) {
+                printf("  FAIL start threshold: mcc players %d -> %d (want %d)\n", t.mcc, got, t.want);
+                ++fails;
+            }
+        }
+        // the compare the hook writes into is where the constants say, with the stock 2
+        uint8_t* const cmp = img + H1N_START_COUNT - 6;
+        static const uint8_t stockCmp[13] = {0x83, 0xBF, 0x28, 0x01, 0x00, 0x00, 0x02, 0x0F, 0x8D, 0x24, 0x01, 0x00, 0x00};
+        if (memcmp(cmp, stockCmp, sizeof(stockCmp)) != 0) {
+            printf("  FAIL the start compare at halo1+%x does not read `cmp dword [rdi+128h],2; jge`\n", (unsigned)(H1N_START_COUNT - 6));
+            ++fails;
+        }
+        // a guest of peer 2 before its game starts: FUN_180067ab0 has not published the session, the
+        // MCC binding knows it; the membership has the host and the two guests (layout 1)
+        H1Layout(1, 3);
+        H1World(2, 3);
+        *(void**)(img + H1_SESSION) = NULL;
+        static uint64_t sessions[1], binding[4];
+        sessions[0] = (uint64_t)(uintptr_t)g_wS;
+        binding[2] = (uint64_t)(uintptr_t)sessions;
+        binding[3] = 1;
+        *(void**)(img + H1_MCC_SESSION) = binding;
+        *(int32_t*)(g_wS + H1MCC_MEMBER_COUNT) = 2;                    // the host and itself so far
+        *(uint32_t*)(img + H1_PARAMS) = 8;                             // a game with other machines
+        *(int32_t*)(img + H1_PARAMS + H1P_PLAYERS) = 3;
+        *(int32_t*)(img + H1_PARAMS + H1P_ENTRY_COUNT) = 3;
+        *(int32_t*)(img + H1_PARAMS + H1P_LOCAL_ID) = 2;
+        *(int32_t*)(img + H1_LAUNCH_STATE) = 8;
+        *(int32_t*)(img + H1_LAUNCH_TIMER) = (int32_t)(GetTickCount() - 4500);
+        g_h1n.threshold = 0;
+        g_h1n.matchmakes = 0;
+        g_h1n.established = -1;
+        g_m.inGame = 0;
+        g_h1LogCount = 0;
+        typedef void (*FnMatchmake)(void*, void*, void*, void*, void*);
+        const FnMatchmake matchmake = (FnMatchmake)(void*)H1nAt(H1N_MATCHMAKE);
+        matchmake(NULL, NULL, NULL, NULL, NULL);
+        static const uint8_t threeCmp[13] = {0x83, 0xBF, 0x28, 0x01, 0x00, 0x00, 0x03, 0x0F, 0x8D, 0x24, 0x01, 0x00, 0x00};
+        if (g_m.matchmakes != 1 || g_h1n.threshold != 3 || memcmp(cmp, threeCmp, sizeof(threeCmp)) != 0 ||
+            H1Logged("the game starts when the session knows 3 players (mcc put 3 in; the stock game: 2)") != 1 ||
+            H1Logged("the script starts the match: launch state 8 for 4 s, mcc players 3 (entries 3, own id 2, with other machines), the session before the start") != 1) {
+            printf("  FAIL the matchmake hook: stock function ran %d times, threshold %d, compare %u, %d lines\n",
+                   g_m.matchmakes, g_h1n.threshold, cmp[6], g_h1LogCount);
+            for (int i = 0; i < g_h1LogCount; ++i) printf("   %s\n", g_h1Log[i]);
+            ++fails;
+        }
+        // the byte gone - fresh engine code, the same count remembered - is written again
+        H1nWriteCode(cmp + 6, 2);
+        g_h1LogCount = 0;
+        matchmake(NULL, NULL, NULL, NULL, NULL);
+        if (g_m.matchmakes != 2 || memcmp(cmp, threeCmp, sizeof(threeCmp)) != 0 ||
+            H1Logged("the game starts when the session knows 3 players (mcc put 3 in; the stock game: 2)") != 1) {
+            printf("  FAIL the matchmake hook with the stock byte back: ran %d times, compare %u, %d lines\n", g_m.matchmakes, cmp[6],
+                   g_h1LogCount);
+            ++fails;
+        }
+        // MCC's parameters without a usable count (a game alone, or none yet): the stock rule again
+        *(int32_t*)(img + H1_PARAMS + H1P_PLAYERS) = 1;
+        matchmake(NULL, NULL, NULL, NULL, NULL);
+        if (g_m.matchmakes != 3 || g_h1n.threshold != 2 || memcmp(cmp, stockCmp, sizeof(stockCmp)) != 0) {
+            printf("  FAIL the matchmake hook with one player: threshold %d, compare %u (want 2, 2)\n", g_h1n.threshold, cmp[6]);
+            ++fails;
+        }
+        // the launch line of the worker thread: once a second while there is no transport, with the
+        // session the binding knows and what it knows about the machines (the first call without a
+        // transport also says that the hooks are installed)
+        H1nLaunch L;
+        H1nLaunchRead(&L);
+        g_h1LogCount = 0;
+        H1NetLog(20000);
+        const int launchLines = g_h1LogCount;
+        H1NetLog(20500);
+        const int launchLines2 = g_h1LogCount;
+        H1NetLog(21100);
+        g_h1n.reported = 1;
+        if (!L.pre || L.known != 2 || L.mccPlayers != 1 || L.entries != 3 || L.ownId != 2 || !L.network || L.state != 8 ||
+            // layout 1: the host's record 0 is peer 0, record 1 is peer 2, record 2 is free, record 3 is peer 1
+            L.ageMs < 4400 || L.ageMs > 7000 || L.machines != 4 || L.local != 1 || L.host != 0 ||
+            L.flags[0] != 3 || L.flags[1] != 3 || L.flags[2] != 0 || L.flags[3] != 3 ||
+            L.peer[0] != 0 || L.peer[1] != 2 || L.peer[2] != 0 || L.peer[3] != 1 ||
+            launchLines != 2 || launchLines2 != 2 || g_h1LogCount != 3 ||
+            H1Logged("halo1 net4: hooks installed, waiting for a coop session") != 1 ||
+            H1Logged("halo1 launch: launch state 8 for") != 2 ||
+            strstr(g_h1Log[1], "peers 0/2/0/1") == NULL) {
+            printf("  FAIL the launch line: pre %d, known %d, mcc %d, entries %d, own %d, net %d, state %d, age %d, machines %d,"
+                   " local %d, host %d, peers %d/%d/%d/%d, flags %x/%x/%x/%x; %d, %d, %d lines (want 2, 2, 3)\n",
+                   L.pre, L.known, L.mccPlayers, L.entries, L.ownId, L.network, L.state, L.ageMs, L.machines, L.local, L.host,
+                   L.peer[0], L.peer[1], L.peer[2], L.peer[3], (unsigned)L.flags[0], (unsigned)L.flags[1],
+                   (unsigned)L.flags[2], (unsigned)L.flags[3], launchLines, launchLines2, g_h1LogCount);
+            for (int i = 0; i < g_h1LogCount; ++i) printf("   %s\n", g_h1Log[i]);
+            ++fails;
+        }
+        // once the game has published the session it is the session, not "before the start"
+        *(void**)(img + H1_SESSION) = g_wS;
+        H1nLaunchRead(&L);
+        if (L.pre || L.session != (uint64_t)(uintptr_t)g_wS || L.known != 2) {
+            printf("  FAIL the launch line after the start: pre %d, session %llx, known %d\n", L.pre, (unsigned long long)L.session, L.known);
+            ++fails;
+        }
+        *(void**)(img + H1_MCC_SESSION) = NULL;
+        *(int32_t*)(img + H1_LAUNCH_STATE) = 0;
+        *(int32_t*)(img + H1_LAUNCH_TIMER) = 0;
+        memset(img + H1_PARAMS, 0, 0x10);
+        *(int32_t*)(img + H1_PARAMS + H1P_PLAYERS) = 0;
+        *(int32_t*)(img + H1_PARAMS + H1P_ENTRY_COUNT) = 0;
+        *(int32_t*)(img + H1_PARAMS + H1P_LOCAL_ID) = 0;
+        // the trace hooks: a line each when something changes, the stock code always
+        typedef void (*FnMccEvent)(void*, int32_t, void*);
+        typedef void (*FnAccept)(void*, int32_t, void*);
+        typedef void (*FnSquad)(void*, void*, void*, void*, int32_t*);
+        typedef void (*FnJoin)(void*, void*, void*);
+        typedef void (*FnHost)(void*, void*, void*, void*);
+        typedef void (*FnAnnounce)(void*, void*);
+        const FnMccEvent mccEvent = (FnMccEvent)(void*)H1nAt(H1N_MCC_EVENT);
+        const FnAccept accept = (FnAccept)(void*)H1nAt(H1N_ACCEPT);
+        const FnSquad squad = (FnSquad)(void*)H1nAt(H1N_SQUAD);
+        const FnJoin join = (FnJoin)(void*)H1nAt(H1N_JOIN);
+        const FnHost host = (FnHost)(void*)H1nAt(H1N_HOST);
+        const FnAnnounce announce = (FnAnnounce)(void*)H1nAt(H1N_ANNOUNCE);
+        static int32_t entries[6] = {4, 0, 0, 1, 1, 2};                // records 4, 0, 1 are peers 0, 1, 2
+        static int64_t list[3];
+        list[0] = (int64_t)(uintptr_t)entries;
+        list[1] = 3;
+        list[2] = 2;
+        int32_t inGame = 3;
+        int32_t counter[32];
+        memset(counter, 0, sizeof(counter));
+        *(int32_t*)(g_wS + H1MCC_MEMBER_COUNT) = 3;
+        g_h1n.established = -1;
+        g_h1n.announced = -1;
+        g_h1LogCount = 0;
+        mccEvent(NULL, 5, NULL);
+        mccEvent(NULL, 5, NULL);                                        // the same code again at once: no line
+        mccEvent(NULL, 0xE, (void*)(uintptr_t)1);
+        accept(g_wM, 0, list);
+        accept(NULL, 1, NULL);                                          // without a list
+        squad(NULL, NULL, NULL, NULL, &inGame);
+        g_m.inGame = 3;
+        squad(NULL, NULL, NULL, NULL, &inGame);
+        squad(NULL, (void*)counter, NULL, NULL, &inGame);               // a question with filters: not the launch's
+        join(NULL, NULL, counter);
+        host(NULL, NULL, counter, NULL);
+        announce(NULL, g_wS);
+        announce(NULL, g_wS);                                           // the same count: no line
+        *(int32_t*)(g_wS + H1MCC_MEMBER_COUNT) = 2;
+        announce(NULL, g_wS);
+        if (g_m.mccEvents != 3 || g_m.accepts != 2 || g_m.squads != 3 || g_m.joins != 1 || g_m.hosts != 1 || g_m.announces != 3 ||
+            inGame != 3 ||
+            H1Logged("mcc event 5") != 1 || H1Logged("mcc event 14, with an argument") != 1 ||
+            H1Logged("a machine is in: host machine 0, the joiner is peer 2, a list of 3 (record/peer): 4/0 0/1 1/2") != 1 ||
+            H1Logged("a machine is in: host machine 1, the joiner is peer -1, a list of -1 (record/peer): ") != 1 ||
+            H1Logged("players in the game: 0") != 1 || H1Logged("players in the game: 3") != 1 ||
+            H1Logged("the session joins a server here (0 entries from mcc)") != 1 ||
+            H1Logged("the session is made here, the host (0 entries from mcc)") != 1 ||
+            H1Logged("the session announces itself: players known 3") != 1 ||
+            H1Logged("the session announces itself: players known 2") != 1 || g_h1LogCount != 10) {
+            printf("  FAIL the launch trace: stock functions ran %d, %d, %d, %d, %d, %d; %d lines\n", g_m.mccEvents,
+                   g_m.accepts, g_m.squads, g_m.joins, g_m.hosts, g_m.announces, g_h1LogCount);
+            for (int i = 0; i < g_h1LogCount; ++i) printf("   %s\n", g_h1Log[i]);
+            ++fails;
+        }
+        g_h1n.established = -1;
+        g_h1n.announced = -1;
+        H1Layout(0, 4);
+        H1World(0, 4);
     }
 
     // ---- the peers the glue's sends go to

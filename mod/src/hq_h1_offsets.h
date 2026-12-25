@@ -66,7 +66,23 @@
                                         //   its own index: with two players it is, on a guest the host's record is 0
                                         //   and its own is 1 whatever its peer is
 #define H1M_JOINER         0x138        // i32: machine being joined (-1)
-#define H1MCC_MEMBER_COUNT 0x128       // in S: i32 count of the member array at S+0x120
+#define H1MCC_MEMBER_COUNT 0x128       // in S: i32 count of the member array at S+0x120 - the players the session
+                                        //   KNOWS: FUN_180065f70 (below) puts one in for every peer whose record
+                                        //   is joined, and starts the game as soon as there are two of them
+#define H1_PARAMS         0x02B406C0   // MCC's launch parameters as the engine keeps them (FUN_1800939d0 copies the
+                                        //   whole block of 0x2BF30 bytes there when MCC starts a game; the layout
+                                        //   is Halo 2's, see hq_offsets.h): +0 flags (bit 3 = a game with other
+                                        //   machines), +0xC start kind
+#define H1P_PLAYERS       0xE8         //   i32: players MCC put in the game (1 = alone; FUN_180b26d3c and
+                                        //   FUN_180b26b6c: "more than one" is what makes the launch wait, state 8)
+#define H1P_ENTRY_COUNT   0x2F0        //   i32: entries at +0xF0 (16 of 0x20 bytes, an id at +0)
+#define H1P_LOCAL_ID      0x2F4        //   i32: this machine's entry (-1)
+#define H1_LAUNCH_STATE   0x02EA32F0   // i32: the engine's launch state machine (FUN_180b27184, every frame):
+                                        //   0 -> 1 (squad start mode) -> 2 -> host 4 / joiner 6 -> 8 = wait until
+                                        //   the game has as many players as MCC said (45 s) -> 0xB = wait until
+                                        //   in the game -> 0xC; 9 = alone. MCC is told at every step
+                                        //   (halo1+0xB8 of its interface: codes 1..4)
+#define H1_LAUNCH_TIMER   0x01B7D6DC   // i32: timeGetTime of the last change of that state
 
 // ---- the engine's channel to one machine, read-only (for the log; decoded 2026-12-23 from the
 // resender's gate FUN_1801d15b0 and the network update FUN_1803f2740). The machine records above are
@@ -184,6 +200,16 @@
                                       //   (FUN_180a997b8 reads it for players 0..3 every frame)
 #define H1_PLAYER_OF_USER  0xB8        //   ... and user -> player, -1 = none (FUN_1800683e0, FUN_180ad0720)
 #define H1M_REMOTE_JOINED  0x02        // bit 1 of a record's flags: the machine has joined (FUN_180055e70)
+#define H1N_MATCHMAKE      0x065F70   // FUN_180065f70 = the script's ExternalPerformMatchmake(map): every 30 ms
+                                      //   for at most 20 s it pumps the network and puts a player into the
+                                      //   session (S+0x120, count S+0x128 - the host is 0) for every peer whose
+                                      //   record is joined; the game starts as soon as the count is at least 2 -
+                                      //   the stock game has nobody else to wait for. After 20 s it starts anyway.
+                                      //   The hook sets the threshold to MCC's player count before the stock code
+                                      //   runs (the first test with three players, 2026-12-25: the host started
+                                      //   with the one guest that had connected, the second joined 2.4 s later
+                                      //   to a game that was running, and never started its own)
+#define H1N_START_COUNT    0x0664C2   // the "2" of `cmp dword ptr [rdi+128h],2; jge` in FUN_180065f70
 
 // ---- code and data signatures: the first eight bytes at the address. Any mismatch means another
 // build: the Halo 1 code of the mod must then stay off. Code rows are the functions the N-player
@@ -229,6 +255,15 @@ static const H1Sig kH1Sigs[] = {
     {"session start",      0x04150F0, {0x40, 0x53, 0x48, 0x83, 0xec, 0x30, 0x48, 0xc7}},   // FUN_1804150f0
     {"raw type vtable",    0x1BA3A58, {0x18, 0xe8, 0x7e, 0x81, 0x01, 0x00, 0x00, 0x00}, 1},   // -> vtable 0x1817EE818
     {"skins type vtable",  0x1BA3A68, {0x08, 0xea, 0x7e, 0x81, 0x01, 0x00, 0x00, 0x00}, 1},   // -> vtable 0x1817eea08
+    // the start of the game and the launch tracing
+    {"matchmake",          0x065F70, {0x48, 0x8b, 0xc4, 0x55, 0x41, 0x54, 0x41, 0x55}},   // FUN_180065f70
+    {"start at two",       0x0664BC, {0x83, 0xbf, 0x28, 0x01, 0x00, 0x00, 0x02, 0x0f}},   // cmp [rdi+128h],2; jge
+    {"mcc events",         0x093CE0, {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x74}},   // FUN_180093ce0
+    {"join accepted",      0x01D33B0, {0x4c, 0x89, 0x44, 0x24, 0x18, 0x55, 0x56, 0x57}},   // FUN_1801d33b0
+    {"players in game",    0x0BE9448, {0x4c, 0x8b, 0xdc, 0x48, 0x83, 0xec, 0x68, 0x33}},   // FUN_180be9448
+    {"session join",       0x226BE0, {0x48, 0x8b, 0xc4, 0x55, 0x57, 0x41, 0x54, 0x41}},   // FUN_180226be0
+    {"session host",       0x226FD0, {0x40, 0x57, 0x48, 0x83, 0xec, 0x30, 0x48, 0xc7}},   // FUN_180226fd0
+    {"session announce",   0x227ED0, {0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41}},   // FUN_180227ed0
 };
 #define H1_SIG_COUNT (sizeof(kH1Sigs) / sizeof(kH1Sigs[0]))
 
@@ -301,7 +336,7 @@ static const H1MccPatch kH1MccPatches[] = {
 };
 #define H1_MCC_PATCH_COUNT (sizeof(kH1MccPatches) / sizeof(kH1MccPatches[0]))
 
-// ---- the eleven places the transport hooks. n = bytes replaced = what the trampoline copies again:
+// ---- the twelve places the transport hooks. n = bytes replaced = what the trampoline copies again:
 // WHOLE INSTRUCTIONS ending where one ends, no RIP-relative operand (HqHookInstall checks it, the
 // self-test too). bytes = the eight the file has there (the hook compares the first n).
 // repl = replaced without calling the original: the merge call site, which the stub repeats itself.
@@ -313,7 +348,7 @@ struct H1nHook {
     const char* what;
 };
 enum { H1NH_DISPATCH, H1NH_BUILD, H1NH_ENCODE, H1NH_DECODE, H1NH_POP, H1NH_TICK, H1NH_SEND, H1NH_RESEND, H1NH_MERGE,
-       H1NH_GATE, H1NH_SESSION };
+       H1NH_GATE, H1NH_SESSION, H1NH_MATCHMAKE };
 static const H1nHook kH1nHooks[] = {
     {H1N_DISPATCH, 11, {0x4c, 0x8b, 0xdc, 0x55, 0x48, 0x81, 0xec, 0xa0}, false, "h1 dispatcher"},
     {H1N_BUILD,     9, {0x40, 0x53, 0x48, 0x81, 0xec, 0x90, 0x00, 0x00}, false, "h1 record build"},
@@ -326,5 +361,36 @@ static const H1nHook kH1nHooks[] = {
     {H1N_MERGE_CALL, 8, {0x48, 0x8d, 0x4e, 0x0c, 0xe8, 0x03, 0xb3, 0xe2}, true,  "h1 merge call"},
     {H1N_GATE,      5, {0x48, 0x89, 0x5c, 0x24, 0x18, 0x48, 0x89, 0x6c}, false, "h1 send gate"},
     {H1N_SESSION_FIX, 6, {0x40, 0x53, 0x48, 0x83, 0xec, 0x30, 0x48, 0xc7}, false, "h1 session start"},
+    {H1N_MATCHMAKE, 6, {0x48, 0x8b, 0xc4, 0x55, 0x41, 0x54, 0x41, 0x55}, false, "h1 matchmake"},
 };
 #define H1N_HOOK_COUNT (sizeof(kH1nHooks) / sizeof(kH1nHooks[0]))
+
+// ---- the launch trace (the log of 2026-12-25 could not tell why the third machine's engine never
+// started its game): six hooks that only write lines and always call the stock code. Optional: one
+// that does not go in costs its lines and nothing else.
+#define H1N_MCC_EVENT     0x093CE0   // FUN_180093ce0(engine, code, argument): what MCC tells the engine
+#define H1N_ACCEPT        0x01D33B0   // FUN_1801d33b0(membership, host machine, {int* entries, int count, int peer}):
+                                     //   a machine is in: the entries are {record, peer} pairs
+#define H1N_SQUAD         0x0BE9448   // FUN_180be9448(0, 0, 0, 0, &count): players the game has; launch state 8
+                                     //   waits until it is MCC's number (FUN_180af261c)
+#define H1N_JOIN          0x226BE0   // FUN_180226be0(session, ?, {int count; entries of 0x18 bytes}): a guest
+                                     //   makes the membership with the host's record ("server" among the entries)
+#define H1N_HOST          0x226FD0   // FUN_180226fd0(session, name, {int count; entries}, ?): the host makes it
+#define H1N_ANNOUNCE      0x227ED0   // FUN_180227ed0(wrapper, session): FUN_180228460 calls it while the session
+                                     //   knows fewer than two players
+enum { H1NH_MCC_EVENT, H1NH_ACCEPT, H1NH_SQUAD, H1NH_JOIN, H1NH_HOST, H1NH_ANNOUNCE };
+struct H1nTrace {
+    uint32_t rva;
+    uint8_t n;
+    uint8_t bytes[8];
+    const char* what;
+};
+static const H1nTrace kH1nTrace[] = {
+    {H1N_MCC_EVENT, 5, {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x74}, "h1 trace mcc events"},
+    {H1N_ACCEPT,    5, {0x4c, 0x89, 0x44, 0x24, 0x18, 0x55, 0x56, 0x57}, "h1 trace join accepted"},
+    {H1N_SQUAD,     7, {0x4c, 0x8b, 0xdc, 0x48, 0x83, 0xec, 0x68, 0x33}, "h1 trace players in game"},
+    {H1N_JOIN,      5, {0x48, 0x8b, 0xc4, 0x55, 0x57, 0x41, 0x54, 0x41}, "h1 trace session join"},   // mov rax,rsp; push rbp; push rdi
+    {H1N_HOST,      6, {0x40, 0x57, 0x48, 0x83, 0xec, 0x30, 0x48, 0xc7}, "h1 trace session host"},
+    {H1N_ANNOUNCE,  5, {0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41}, "h1 trace session announce"},
+};
+#define H1N_TRACE_COUNT (sizeof(kH1nTrace) / sizeof(kH1nTrace[0]))
