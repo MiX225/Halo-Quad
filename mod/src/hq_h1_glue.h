@@ -83,6 +83,8 @@ struct H1Net {
     void (*flush)(void*);
     void (*erase)(void*, int32_t, int32_t);
     void (*sessionFix)(void*);
+    bool (*hasPlayer)(void*, int);
+    unsigned checkedPeers;
     int (*nextReady)(void*);
     LONG extraLaunchPackets;
     void (*matchmake)(void*, void*, void*, void*, void*);   // FUN_180065f70: ExternalPerformMatchmake
@@ -472,6 +474,26 @@ static int H1nLaunchPass(void* m, const void* ret) {
     }
     return peer; // caller owns the last open packet
 }
+// Registration takes a peer, but the sorted session table stores player IDs.
+// Keep the original argument for every other caller and session implementation.
+static bool H1nMatchLookup(void* session, int peer, const void* ret) {
+    int key = peer;
+    if (g_h1n.installed && g_h1n.tracing && g_h1n.threshold >= 3 && g_h1n.threshold <= 4 &&
+        ret == H1nAt(H1N_LOOKUP_RET) && peer > 0 && peer < 4) {
+        void** table = *(void***)session;
+        if (table && table[0xb0 / 8] == H1nAt(H1N_REGISTER) &&
+            table[0x110 / 8] == H1nAt(H1N_REGISTER_PAIR)) key = peer * 2;
+        if (!(g_h1n.checkedPeers & (1u << peer))) {
+            g_h1n.checkedPeers |= 1u << peer;
+            Log("halo1 launch: checking peer %d with player key %d", peer, key);
+        }
+    }
+    return g_h1n.hasPlayer(session, key);
+}
+static bool H1nHasPlayer(void* session, int peer) {
+    return H1nMatchLookup(session, peer, _ReturnAddress());
+}
+
 static int H1nNextReady(void* m) {
     return H1nLaunchPass(m, _ReturnAddress());
 }
@@ -479,6 +501,7 @@ static int H1nNextReady(void* m) {
 static void H1nMatchmake(void* self, void* a, void* b, void* c, void* d) {
     if (g_h1n.installed && g_optH1Net) {
         ++g_h1n.matchmakes;
+        g_h1n.checkedPeers = 0;
         g_h1n.extraLaunchPackets = 0;
         for (auto& row : g_h1n.samples)
             for (auto& count : row) InterlockedExchange(&count, 0);
@@ -1211,6 +1234,7 @@ static void H1InstallNet(uint8_t* base) {
     hooks[H1NH_MERGE] = stub;                    origs[H1NH_MERGE] = NULL;     // the stub never calls it
     hooks[H1NH_GATE] = (void*)H1nGate;           origs[H1NH_GATE] = (void**)&g_h1n.gate;
     hooks[H1NH_SESSION] = (void*)H1nSessionFix;  origs[H1NH_SESSION] = (void**)&g_h1n.sessionFix;
+    hooks[H1NH_PLAYER_LOOKUP] = (void*)H1nHasPlayer; origs[H1NH_PLAYER_LOOKUP] = (void**)&g_h1n.hasPlayer;
     hooks[H1NH_NEXT_READY] = (void*)H1nNextReady; origs[H1NH_NEXT_READY] = (void**)&g_h1n.nextReady;
     hooks[H1NH_MATCHMAKE] = (void*)H1nMatchmake; origs[H1NH_MATCHMAKE] = (void**)&g_h1n.matchmake;
     bool ok = true;

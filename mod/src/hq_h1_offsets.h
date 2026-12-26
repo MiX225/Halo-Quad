@@ -200,6 +200,9 @@
                                       //   (FUN_180a997b8 reads it for players 0..3 every frame)
 #define H1_PLAYER_OF_USER  0xB8        //   ... and user -> player, -1 = none (FUN_1800683e0, FUN_180ad0720)
 #define H1M_REMOTE_JOINED  0x02        // bit 1 of a record's flags: the machine has joined (FUN_180055e70)
+#define H1N_LOOKUP_RET    0x66512  // ExternalPerformMatchmake, immediately after the player check
+#define H1N_REGISTER      0x3F31B0 // session vtable +0xb0 forwards the peer to +0x110
+#define H1N_REGISTER_PAIR 0x3F3750 // stores the first local player under peer * 2
 #define H1N_READY_RET 0x3F29F9  // periodic membership pump, immediately after call to 1d13f0
 #define H1N_MATCHMAKE      0x065F70   // FUN_180065f70 = the script's ExternalPerformMatchmake(map): every 30 ms
                                       //   for at most 20 s it pumps the network and puts a player into the
@@ -349,7 +352,7 @@ struct H1nHook {
     const char* what;
 };
 enum { H1NH_DISPATCH, H1NH_BUILD, H1NH_ENCODE, H1NH_DECODE, H1NH_POP, H1NH_TICK, H1NH_SEND, H1NH_RESEND, H1NH_MERGE,
-       H1NH_GATE, H1NH_SESSION, H1NH_MATCHMAKE, H1NH_NEXT_READY };
+       H1NH_GATE, H1NH_SESSION, H1NH_MATCHMAKE, H1NH_NEXT_READY, H1NH_PLAYER_LOOKUP };
 static const H1nHook kH1nHooks[] = {
     {H1N_DISPATCH, 11, {0x4c, 0x8b, 0xdc, 0x55, 0x48, 0x81, 0xec, 0xa0}, false, "h1 dispatcher"},
     {H1N_BUILD,     9, {0x40, 0x53, 0x48, 0x81, 0xec, 0x90, 0x00, 0x00}, false, "h1 record build"},
@@ -364,6 +367,7 @@ static const H1nHook kH1nHooks[] = {
     {H1N_SESSION_FIX, 6, {0x40, 0x53, 0x48, 0x83, 0xec, 0x30, 0x48, 0xc7}, false, "h1 session start"},
     {H1N_MATCHMAKE, 6, {0x48, 0x8b, 0xc4, 0x55, 0x41, 0x54, 0x41, 0x55}, false, "h1 matchmake"},
     {0x1D13F0, 5, {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c}, false, "h1 launch scheduler"},
+    {0x3F3290, 9, {0x40,0x57,0x44,0x8b,0x81,0x28,0x01,0x00}, false, "h1 match player lookup"},
 };
 #define H1N_HOOK_COUNT (sizeof(kH1nHooks) / sizeof(kH1nHooks[0]))
 

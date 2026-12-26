@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.14-h1.11 - 2026-12-26 (experimental)
+
+- Both guests accepted the host in h1.10, but all machines counted two players.
+  In 3/4-player matchmaking, look up the first player of each peer by the key
+  used at registration (2 * peer). Peer 2 previously collided with peer 1.
+  Applies only to the verified session implementation. Online test pending.
+
 ## v0.14-h1.10 - 2026-12-26 (experimental)
 
 - During three- and four-player matchmaking, let the periodic membership pump

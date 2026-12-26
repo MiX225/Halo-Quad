@@ -520,6 +520,38 @@ static int TestH1Glue(const wchar_t* path) {
         return fails;
     }
 
+    // Exercise the real binary search through its trampoline with a synthetic
+    // session. Keys 0 and 2 exist before peer 2 arrives. Then add 4 and 6.
+    if (g_h1n.installed && g_h1n.hasPlayer) {
+        const uint8_t lookupCall[] = {0x8b,0xd6,0x48,0x8b,0xcf,0xe8,0x7e,0xcd,0x38,0};
+        const void* site = img + H1N_LOOKUP_RET;
+        uint64_t sessionData[40] = {};
+        uint64_t entries[] = {0,1,2,1,4,1,6,1};
+        sessionData[0x120/8] = (uint64_t)entries;
+        bool valid = !memcmp(img + H1N_LOOKUP_RET - sizeof(lookupCall), lookupCall, sizeof(lookupCall));
+        g_h1n.tracing = 1;
+        const int tables[] = {0x180c4f0, 0x17fb3c8};
+        for (int v : tables) {
+            sessionData[0] = (uint64_t)(img + v);
+            sessionData[0x128/8] = 2;
+            g_h1n.threshold = 3;
+            valid = valid && H1nMatchLookup(sessionData, 1, site) && !H1nMatchLookup(sessionData, 2, site)
+                && H1nMatchLookup(sessionData, 2, nullptr);
+            g_h1n.threshold = 2;
+            valid = valid && H1nMatchLookup(sessionData, 2, site);
+            g_h1n.threshold = 4;
+            sessionData[0x128/8] = 3;
+            valid = valid && H1nMatchLookup(sessionData, 2, site) && !H1nMatchLookup(sessionData, 3, site);
+            sessionData[0x128/8] = 4;
+            valid = valid && H1nMatchLookup(sessionData, 3, site);
+        }
+        if (!valid) {
+            printf("FAIL matchmaking: player key collision or unexpected registration table\n");
+            ++fails;
+        }
+        g_h1n.threshold = g_h1n.tracing = 0;
+        g_h1LogCount = 0;
+    }
     // 3. the hooks' bodies with the mock engine behind the trampolines and the engine functions
     g_h1n.dispatch = MockDispatch;
     g_h1n.build = MockBuild;
