@@ -101,6 +101,9 @@ struct H1Net {
     volatile LONG tracing;
     volatile LONG samples[3][4];
     volatile LONG lastSample[3][4][3];
+    void (*scriptEvent)(uintptr_t, int, void*);
+    void (*gameEntry)(void*, void*, uint32_t, uintptr_t, uintptr_t);
+    void (*levelEntry)(void*, void*, void*, uint32_t, uintptr_t);
     void (*announce)(void*, void*);
     // what the trace last wrote down (the engine thread writes it, the worker thread only reads)
     int32_t threshold;          // the "at least N players" of the game start (0 = the hook has not run)
@@ -515,7 +518,31 @@ static void H1nMatchmake(void* self, void* a, void* b, void* c, void* d) {
         } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
     g_h1n.matchmake(self, a, b, c, d);
+    if (g_h1n.tracing) H1nTraceLine("matchmake returned");
     InterlockedExchange(&g_h1n.tracing, 0);
+}
+
+// Only label the two event submissions in ExternalPerformMatchmake.
+// A successful submission is not proof the script handled the event.
+static void H1nScriptEvent(uintptr_t self, int id, void* args) {
+    const void* ret = _ReturnAddress();
+    const char* name = ret == H1nAt(0x66905) ? "MatchmakeSetDifficulty" :
+                       ret == H1nAt(0x669cd) ? "MatchmakeGameStart" : nullptr;
+    if (name) Log("halo1 launch: submitting %s id %d", name, id);
+    g_h1n.scriptEvent(self, id, args);
+    if (name) Log("halo1 launch: submitted %s id %d", name, id);
+}
+static void H1nGameEntry(void* self, void* map, uint32_t mode, uintptr_t option, uintptr_t network) {
+    if (g_h1n.installed)
+        Log("halo1 launch: game entry mode %u network %u enabled %d", mode, (unsigned)(network & 255),
+            H1nI32(0x1B7AA80));
+    g_h1n.gameEntry(self, map, mode, option, network);
+    if (g_h1n.installed) H1nTraceLine("game entry returned");
+}
+static void H1nLevelEntry(void* self, void* map, void* path, uint32_t mode, uintptr_t option) {
+    if (g_h1n.installed) Log("halo1 launch: level entry mode %u option %u", mode, (unsigned)(option & 255));
+    g_h1n.levelEntry(self, map, path, mode, option);
+    if (g_h1n.installed) H1nTraceLine("level entry returned");
 }
 
 // Only during matchmaking. Machine indices are local to M, not lobby or peer IDs.
@@ -1259,6 +1286,9 @@ static void H1InstallNet(uint8_t* base) {
     trace[H1NH_QUEUE] = (void*)H1nEnqueue; traceOrig[H1NH_QUEUE] = (void**)&g_h1n.enqueue;
     trace[H1NH_INBOX] = (void*)H1nInbox;   traceOrig[H1NH_INBOX] = (void**)&g_h1n.inbox;
     trace[H1NH_PACK] = (void*)H1nPack;     traceOrig[H1NH_PACK] = (void**)&g_h1n.pack;
+    trace[H1NH_SCRIPT_EVENT] = (void*)H1nScriptEvent; traceOrig[H1NH_SCRIPT_EVENT] = (void**)&g_h1n.scriptEvent;
+    trace[H1NH_GAME_ENTRY] = (void*)H1nGameEntry; traceOrig[H1NH_GAME_ENTRY] = (void**)&g_h1n.gameEntry;
+    trace[H1NH_LEVEL_ENTRY] = (void*)H1nLevelEntry; traceOrig[H1NH_LEVEL_ENTRY] = (void**)&g_h1n.levelEntry;
     trace[H1NH_ANNOUNCE] = (void*)H1nAnnounce;     traceOrig[H1NH_ANNOUNCE] = (void**)&g_h1n.announce;
     for (size_t i = 0; i < H1N_TRACE_COUNT; ++i) {
         const H1nTrace& t = kH1nTrace[i];

@@ -603,6 +603,31 @@ static int TestH1Glue(const wchar_t* path) {
     g_h1n.join = MockJoin;
     g_h1n.host = MockHost;
     g_h1n.announce = MockAnnounce;
+    if (g_h1n.installed && g_h1n.traced == (int)H1N_TRACE_COUNT) {
+        // Verify both return addresses label calls to the event dispatcher in this build.
+        const int sites[] = {0x66905, 0x669cd};
+        for (int site : sites) {
+            if (img[site-5] != 0xe8 || site + *(int32_t*)(img + site - 4) != 0x189120) {
+                printf("FAIL script event call at %x\n", site);
+                ++fails;
+            }
+        }
+        int forwarded = 0;
+        g_h1n.gameEntry = [](void* s, void* map, uint32_t mode, uintptr_t option, uintptr_t net) {
+            if (s == map && mode == 2 && option == 3 && net == 1) ++*(int*)s;
+        };
+        g_h1n.levelEntry = [](void* s, void* map, void* path, uint32_t mode, uintptr_t option) {
+            if (s == map && s == path && mode == 3 && option == 1) ++*(int*)s;
+        };
+        g_h1LogCount = 0;
+        ((decltype(g_h1n.gameEntry))(img + 0x67ab0))(&forwarded, &forwarded, 2, 3, 1);
+        ((decltype(g_h1n.levelEntry))(img + 0x66df0))(&forwarded, &forwarded, &forwarded, 3, 1);
+        if (forwarded != 2 || H1Logged("game entry returned") != 1 || H1Logged("level entry returned") != 1) {
+            printf("FAIL launch trace forwarding or return markers\n");
+            ++fails;
+        }
+        g_h1LogCount = 0;
+    }
     {
         uint8_t m[0x190] = {}, records[0x118 * 3] = {}, events[0x50 * 2] = {};
         int* sync = (int*)(img + 0x2D603A4);
@@ -1203,7 +1228,7 @@ static int TestH1Glue(const wchar_t* path) {
         const FnMatchmake matchmake = (FnMatchmake)(void*)H1nAt(H1N_MATCHMAKE);
         matchmake(NULL, NULL, NULL, NULL, NULL);
         static const uint8_t threeCmp[13] = {0x83, 0xBF, 0x28, 0x01, 0x00, 0x00, 0x03, 0x0F, 0x8D, 0x24, 0x01, 0x00, 0x00};
-        if (g_m.matchmakes != 1 || g_h1n.threshold != 3 || memcmp(cmp, threeCmp, sizeof(threeCmp)) != 0 ||
+        if (H1Logged("matchmake returned") != 1 || g_m.matchmakes != 1 || g_h1n.threshold != 3 || memcmp(cmp, threeCmp, sizeof(threeCmp)) != 0 ||
             H1Logged("the game starts when the session knows 3 players (mcc put 3 in; the stock game: 2)") != 1 ||
             H1Logged("the script starts the match: launch state 8 for 4 s, mcc players 3 (entries 3, own id 2, with other machines), the session before the start") != 1) {
             printf("  FAIL the matchmake hook: stock function ran %d times, threshold %d, compare %u, %d lines\n",

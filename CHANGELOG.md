@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.14-h1.12 - 2026-12-26 (experimental diagnostics)
+
+- h1.11 registered all three players on all three machines, but no game tick ran.
+  Trace both script event submissions, matchmaking return, game and level entry
+  and return. Keep h1.11 scheduling and registration. Online test pending.
+
 ## v0.14-h1.11 - 2026-12-26 (experimental)
 
 - Both guests accepted the host in h1.10, but all machines counted two players.

@@ -384,7 +384,7 @@ static const H1nHook kH1nHooks[] = {
 #define H1N_HOST          0x226FD0   // FUN_180226fd0(session, name, {int count; entries}, ?): the host makes it
 #define H1N_ANNOUNCE      0x227ED0   // FUN_180227ed0(wrapper, session): FUN_180228460 calls it while the session
                                      //   knows fewer than two players
-enum { H1NH_MCC_EVENT, H1NH_ACCEPT, H1NH_SQUAD, H1NH_JOIN, H1NH_HOST, H1NH_ANNOUNCE, H1NH_QUEUE, H1NH_INBOX, H1NH_PACK };
+enum { H1NH_MCC_EVENT, H1NH_ACCEPT, H1NH_SQUAD, H1NH_JOIN, H1NH_HOST, H1NH_ANNOUNCE, H1NH_QUEUE, H1NH_INBOX, H1NH_PACK, H1NH_SCRIPT_EVENT, H1NH_GAME_ENTRY, H1NH_LEVEL_ENTRY };
 struct H1nTrace {
     uint32_t rva;
     uint8_t n;
@@ -401,5 +401,8 @@ static const H1nTrace kH1nTrace[] = {
     {0x1D03A0, 6, {0x48,0x8b,0xc4,0x55,0x41,0x54,0x41,0x55}, "h1 trace queue"},
     {0x1CF2F0, 5, {0x40,0x53,0x55,0x56,0x57,0x41,0x54,0x41}, "h1 trace inbox"},
     {0x1D17E0, 5, {0x48,0x8b,0xc4,0x55,0x57,0x41,0x54,0x41}, "h1 trace pack"},
+    {0x189120, 5, {0x4c,0x89,0x44,0x24,0x18,0x89,0x54,0x24}, "h1 trace script event"},
+    {0x067AB0, 5, {0x48,0x89,0x54,0x24,0x10,0x55,0x56,0x57}, "h1 trace game entry"},
+    {0x066DF0, 6, {0x40,0x55,0x56,0x57,0x41,0x54,0x41,0x55}, "h1 trace level entry"},
 };
 #define H1N_TRACE_COUNT (sizeof(kH1nTrace) / sizeof(kH1nTrace[0]))
