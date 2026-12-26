@@ -552,6 +552,33 @@ static int TestH1Glue(const wchar_t* path) {
         g_h1n.threshold = g_h1n.tracing = 0;
         g_h1LogCount = 0;
     }
+    if (g_h1n.installed) {
+        const uint8_t wrapCall[] = {0xe8,0x7e,0x49,0x00,0x00};
+        const void* initSite = img + H1N_INIT_WRAP_RET;
+        bool valid = !memcmp(img + H1N_INIT_WRAP_RET - 5, wrapCall, sizeof(wrapCall));
+        auto countPlayers = (decltype(g_h1n.scriptCount))(img + 0x64fc0);
+        int session[80] = {}, other[80] = {};
+        g_h1n.tracing = 1;
+        for (int n = 2; n <= 4; ++n) {
+            g_h1n.threshold = n;
+            session[0x128/4] = other[0x128/4] = n;
+            H1nBeginMode(session, nullptr);
+            valid = valid && countPlayers(session) == n;
+            H1nBeginMode(session, initSite);
+            valid = valid && countPlayers(other) == n && countPlayers(session) == 2 &&
+                    countPlayers(session) == 2 && countPlayers(session) == n && session[0x128/4] == n;
+            H1nEndMode();
+            H1nBeginMode(session, initSite);
+            H1nEndMode();
+            valid = valid && countPlayers(session) == n;
+        }
+        g_h1n.threshold = g_h1n.tracing = 0;
+        if (!valid) {
+            printf("FAIL campaign mode count or session isolation\n");
+            ++fails;
+        }
+        g_h1LogCount = 0;
+    }
     // 3. the hooks' bodies with the mock engine behind the trampolines and the engine functions
     g_h1n.dispatch = MockDispatch;
     g_h1n.build = MockBuild;

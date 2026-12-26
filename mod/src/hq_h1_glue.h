@@ -85,6 +85,11 @@ struct H1Net {
     void (*sessionFix)(void*);
     bool (*hasPlayer)(void*, int);
     unsigned checkedPeers;
+    void* (*wrapSession)(void*, void*, uint32_t);
+    int (*scriptCount)(void*);
+    volatile LONG initThread;
+    void* initSession;
+    int modeReads;
     int (*nextReady)(void*);
     LONG extraLaunchPackets;
     void (*matchmake)(void*, void*, void*, void*, void*);   // FUN_180065f70: ExternalPerformMatchmake
@@ -501,6 +506,38 @@ static int H1nNextReady(void* m) {
     return H1nLaunchPass(m, _ReturnAddress());
 }
 
+// MatchMake_campaign_net.Init calls ApplyChangeMode. Its two PlayersCount
+// comparisons recognize 1 and 2 only. Scope the compatibility value to the
+// session passed to Init on this thread. Never change the session's table.
+static void H1nBeginMode(void* session, const void* ret) {
+    if (ret != H1nAt(H1N_INIT_WRAP_RET) || !session || !g_h1n.installed ||
+        !g_h1n.tracing || g_h1n.threshold < 3 || g_h1n.threshold > 4) return;
+    g_h1n.initSession = session;
+    g_h1n.modeReads = 0;
+    InterlockedExchange(&g_h1n.initThread, (LONG)GetCurrentThreadId());
+}
+static void H1nEndMode() {
+    if (g_h1n.initThread != (LONG)GetCurrentThreadId()) return;
+    InterlockedExchange(&g_h1n.initThread, 0);
+    g_h1n.initSession = nullptr;
+    Log("halo1 launch: campaign mode count reads %d", g_h1n.modeReads);
+}
+static void* H1nWrapSession(void* out, void* session, uint32_t flags) {
+    void* result = g_h1n.wrapSession(out, session, flags);
+    H1nBeginMode(session, _ReturnAddress());
+    return result;
+}
+static int H1nScriptCount(void* session) {
+    const int count = g_h1n.scriptCount(session);
+    if (g_h1n.initThread == (LONG)GetCurrentThreadId() && session == g_h1n.initSession &&
+        count == g_h1n.threshold && g_h1n.modeReads < 2) {
+        ++g_h1n.modeReads;
+        Log("halo1 launch: campaign mode reads 2 for %d registered players", count);
+        return 2;
+    }
+    return count;
+}
+
 static void H1nMatchmake(void* self, void* a, void* b, void* c, void* d) {
     if (g_h1n.installed && g_optH1Net) {
         ++g_h1n.matchmakes;
@@ -518,6 +555,7 @@ static void H1nMatchmake(void* self, void* a, void* b, void* c, void* d) {
         } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
     g_h1n.matchmake(self, a, b, c, d);
+    H1nEndMode(); // fallback if the event trace is unavailable
     if (g_h1n.tracing) H1nTraceLine("matchmake returned");
     InterlockedExchange(&g_h1n.tracing, 0);
 }
@@ -528,6 +566,7 @@ static void H1nScriptEvent(uintptr_t self, int id, void* args) {
     const void* ret = _ReturnAddress();
     const char* name = ret == H1nAt(0x66905) ? "MatchmakeSetDifficulty" :
                        ret == H1nAt(0x669cd) ? "MatchmakeGameStart" : nullptr;
+    if (name) H1nEndMode();
     if (name) Log("halo1 launch: submitting %s id %d", name, id);
     g_h1n.scriptEvent(self, id, args);
     if (name) Log("halo1 launch: submitted %s id %d", name, id);
@@ -1261,6 +1300,8 @@ static void H1InstallNet(uint8_t* base) {
     hooks[H1NH_MERGE] = stub;                    origs[H1NH_MERGE] = NULL;     // the stub never calls it
     hooks[H1NH_GATE] = (void*)H1nGate;           origs[H1NH_GATE] = (void**)&g_h1n.gate;
     hooks[H1NH_SESSION] = (void*)H1nSessionFix;  origs[H1NH_SESSION] = (void**)&g_h1n.sessionFix;
+    hooks[H1NH_WRAP_SESSION] = (void*)H1nWrapSession; origs[H1NH_WRAP_SESSION] = (void**)&g_h1n.wrapSession;
+    hooks[H1NH_SCRIPT_COUNT] = (void*)H1nScriptCount; origs[H1NH_SCRIPT_COUNT] = (void**)&g_h1n.scriptCount;
     hooks[H1NH_PLAYER_LOOKUP] = (void*)H1nHasPlayer; origs[H1NH_PLAYER_LOOKUP] = (void**)&g_h1n.hasPlayer;
     hooks[H1NH_NEXT_READY] = (void*)H1nNextReady; origs[H1NH_NEXT_READY] = (void**)&g_h1n.nextReady;
     hooks[H1NH_MATCHMAKE] = (void*)H1nMatchmake; origs[H1NH_MATCHMAKE] = (void**)&g_h1n.matchmake;

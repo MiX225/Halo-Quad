@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.14-h1.13 - 2026-12-26 (experimental)
+
+- All h1.12 machines submitted MatchmakeGameStart with three players but never
+  entered LoadLevelCoop. The network campaign script selects co-op only at 2.
+  Return 2 for the first two matching PlayersCount reads during campaign Init
+  on the matchmaking thread. Keep the actual session roster. Online test pending.
+
 ## v0.14-h1.12 - 2026-12-26 (experimental diagnostics)
 
 - h1.11 registered all three players on all three machines, but no game tick ran.
