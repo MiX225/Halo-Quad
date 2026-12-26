@@ -207,7 +207,7 @@ static void MockSend(void*, uint32_t peerMask, int32_t id, void* event) {
 
 static int64_t MockPop(void* dest) {                                 // FUN_180057100 (client)
     if (!g_m.inCount) return 0;
-    memcpy(dest, g_m.inQueue, hq_h1::kRecord);
+    memcpy(dest, g_m.inQueue, 2 * hq_h1::kAction); // no metadata in the real pop result
     memmove(g_m.inQueue, g_m.inQueue + hq_h1::kRecord, (size_t)(g_m.inCount - 1) * hq_h1::kRecord);
     --g_m.inCount;
     ++g_m.pops;
@@ -966,10 +966,20 @@ static int TestH1Glue(const wchar_t* path) {
                     }
                     // the simulation: the record is taken, the stock merge fills slots 0 and 1, then the mod's part
                     memcpy(g_m.inQueue, rec, hq_h1::kRecord);
-                    g_m.inCount = 1;
+                    // A second record replaces the first during pop.
+                    g_m.inCount = 2;
+                    *(int32_t*)(g_m.inQueue + hq_h1::kRecord + 0x64) = number + 1;
+                    *(uint8_t**)(img + H1_IN_QUEUE) = g_m.inQueue;
+                    *(int32_t*)(img + H1_IN_QUEUE_COUNT) = g_m.inCount;
                     uint8_t mine[0xC + 4 * hq_h1::kAction];
                     memset(mine, 0, sizeof(mine));
+                    *(int32_t*)(mine + 0x64) = -123;
                     pop(mine);
+                    if (g_h1n.lastPopped != number || *(int32_t*)(mine + 0x64) != -123) {
+                        printf("FAIL guest pop: expected head %d, got %d\n", number, g_h1n.lastPopped);
+                        ++fails;
+                    }
+                    *(int32_t*)(mine + 0x64) = 0;
                     *(uint32_t*)(mine + 8) = 3;
                     memcpy(mine + 0xC, rec, hq_h1::kAction);
                     memcpy(mine + 0xC + hq_h1::kAction, rec + hq_h1::kAction, hq_h1::kAction);

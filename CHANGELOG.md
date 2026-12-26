@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.14-h1.15 - 2026-12-26 (experimental)
+
+- Both guests reached tick 2304 in h1.14 but merged zero action extensions.
+  Read the record number from the queue before pop. The stock output contains
+  only the first two actions. Correct the mock and log sampled action masks.
+  Live synchronization test pending.
+
 ## v0.14-h1.14 - 2026-12-26 (experimental)
 
 - Keep records until all joined guests have reported their first input. Use the

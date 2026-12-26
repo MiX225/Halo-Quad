@@ -935,6 +935,8 @@ static void H1nBuild(uint8_t* slots) {
         hq_h1::Ext* e = hq_h1::ExtAt(n.ext, number);
         e->number = number;
         e->mask = (uint8_t)(bits & 0xC);
+        if ((number & 127) == 0)
+            Log("halo1 actions: host record %d mask %x extra %x", number, bits, (unsigned)e->mask);
         hq_h1::Compact(e->a2, slots + 2 * hq_h1::kAction, 2);
         hq_h1::Compact(e->a3, slots + 3 * hq_h1::kAction, 3);
         e->valid = 1;
@@ -993,9 +995,24 @@ static void H1nDecode(void* type, void* bits, void** storage) {
 
 // ---- guest: remember which record the stock merge takes
 static int64_t H1nPop(void* dest) {
+    // Stock pop writes only two actions (0x60 bytes), then slides the queue.
+    g_h1n.popped = 0;
+    int32_t number = 0;
+    bool ready = false;
+    if (g_h1n.net.active && g_h1n.net.role > 0) {
+        __try {
+            const uint8_t* head = *(const uint8_t* const*)H1nAt(H1_IN_QUEUE);
+            if (head && H1nI32(H1_IN_QUEUE_COUNT) > 0) {
+                number = *(const int32_t*)(head + 0x64);
+                ready = true;
+            }
+        } __except (H1nFilter(GetExceptionInformation())) {
+            H1nFail("record queue head");
+        }
+    }
     const int64_t taken = g_h1n.pop(dest);
-    if (taken && g_h1n.net.active) {
-        g_h1n.lastPopped = *(int32_t*)((uint8_t*)dest + 0x64);
+    if (taken && ready) {
+        g_h1n.lastPopped = number;
         g_h1n.popped = 1;
     }
     return taken;
@@ -1014,6 +1031,8 @@ static void H1nPostMerge(uint8_t* blob, uint32_t* mask) {
         if (e->mask & 8) hq_h1::SlotFrom(slots + 3 * hq_h1::kAction, e->a3);
         *mask |= e->mask;
         ++n.stMerged;
+        if ((g_h1n.lastPopped & 127) == 0)
+            Log("halo1 actions: guest record %d mask %x extra %x", g_h1n.lastPopped, *mask, (unsigned)e->mask);
     } __except (H1nFilter(GetExceptionInformation())) {
         H1nFail("merge");
     }

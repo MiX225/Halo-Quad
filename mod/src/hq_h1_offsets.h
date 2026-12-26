@@ -39,6 +39,7 @@
 #define H1_TICK_TIMES      0x02E9FD68   // -> +0xC tick counter
 #define H1_START_FLAG      0x02B2101B   // u8: the other player has started (host side)
 #define H1_RAW_STATE       0x01BA3A00   // 0x58 bytes: the latest RAW input; flags +0x38, +0x39; seq +0x60
+#define H1_IN_QUEUE 0x01BA39D8 // pointer to full records before pop
 #define H1_IN_QUEUE_COUNT  0x01BA39E0   // i32: records ready for the simulation (client)
 #define H1_OUT_QUEUE_COUNT 0x01BA39F0   // i32: records without an acknowledgement (host)
 #define H1_DET_SEQ         0x01BA39F8   // i32: records built (host) / records consumed = its acknowledgement (client)
