@@ -109,25 +109,34 @@ static inline void NetClear(Net& n) { memset(&n, 0, sizeof(n)); }
 struct Unified {
     int guests;
     uint8_t pause, started;
-    int32_t ack;
+    int32_t ack, consumed;
 };
 
 static inline void Unify(const Net& n, Unified& u) {
     u.guests = 0;
     u.pause = 0;
     u.started = 1;
-    u.ack = 0x7FFFFFFF;
+    u.ack = u.consumed = 0x7FFFFFFF;
     for (int p = 1; p < kPlayers; ++p) {
-        if (!n.have[p]) continue;
+        // A joined guest may spend seconds loading before sending its first RAW.
+        // It has acknowledged nothing, including record zero.
+        if (!n.have[p]) {
+            if (n.guests & (1u << p)) {
+                u.started = 0;
+                u.ack = u.consumed = -1;
+            }
+            continue;
+        }
         const Raw* r = (const Raw*)n.raw[p];
         ++u.guests;
         u.pause |= r->pause;
         u.started &= r->started;
+        if (r->x34 < u.consumed) u.consumed = r->x34;
         if (r->ack < u.ack) u.ack = r->ack;
     }
     if (u.guests == 0) {
         u.started = 0;
-        u.ack = 0;
+        u.ack = u.consumed = n.guests ? -1 : 0;
     }
 }
 

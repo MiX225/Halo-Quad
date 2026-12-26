@@ -303,6 +303,7 @@ static bool H1nFixStart() {
 
 // At FUN_1804150f0, right after FUN_180067ab0's stores: the stock host/client branches above them
 // have run with the boolean (a guest of any peer got the client's path and its profile)
+static void H1nRefresh();
 static void H1nSessionFix(void* p) {
     if (g_h1n.installed && g_optH1Net) {
         g_h1n.stage = 0;
@@ -317,6 +318,8 @@ static void H1nSessionFix(void* p) {
                     H1nI32(H1_PARAMS + H1P_PLAYERS), g_h1n.threshold);
             }
             H1nFixStart();
+            // The first records can arrive well before a slow guest's first tick.
+            if (S && g_h1n.threshold >= 3 && H1nI32(H1_IS_CLIENT) > 0) H1nRefresh();
         } __except (H1nFilter(GetExceptionInformation())) {
             H1nFail("session start");
         }
@@ -878,6 +881,7 @@ static int64_t H1nDispatchBody(void* sink, int64_t sender, int32_t ev, int64_t p
         // flags here and prune the queue here
         s[0x68] = u.pause;
         s[0x69] = u.started;
+        *(int32_t*)(s + 0x64) = u.consumed;
         H1nPrune(sink, u.ack);
         return 0;
     }
@@ -888,6 +892,7 @@ static int64_t H1nDispatchBody(void* sink, int64_t sender, int32_t ev, int64_t p
     if (g_h1n.synthSeq < saved.seq) g_h1n.synthSeq = saved.seq;
     if (g_h1n.synthSeq < *(const int32_t*)(s + 0x60)) g_h1n.synthSeq = *(const int32_t*)(s + 0x60);
     p->seq = ++g_h1n.synthSeq;
+    p->x34 = u.consumed; // limit the host lead by the slowest simulation
     p->ack = u.ack;
     p->mask = 0;                            // out-of-order records are dropped when all have them
     const int64_t result = g_h1n.dispatch(sink, sender, ev, p4, holder);
@@ -1398,6 +1403,16 @@ static void H1NetLog(uint32_t nowMs) {
         n.stPruned, (unsigned)n.skinsHave, (unsigned)n.skinsApplied, n.stGateOk, n.stGateConn, n.stGateWin,
         n.stGateNo, linkText, link.connState, link.window, txAge, rxAge,
         n.stSender[0], n.stSender[1], n.stSender[2], n.stSender[3]);
+    if (n.role == 0 && (n.guests & 0x0c)) {
+        hq_h1::Unified progress;
+        hq_h1::Unify(n, progress);
+        Log("halo1 progress: inputs %d/%d/%d, ack %d/%d/%d, shared ack %d consumed %d started %d",
+            n.have[1], n.have[2], n.have[3],
+            n.have[1] ? ((const hq_h1::Raw*)n.raw[1])->ack : -1,
+            n.have[2] ? ((const hq_h1::Raw*)n.raw[2])->ack : -1,
+            n.have[3] ? ((const hq_h1::Raw*)n.raw[3])->ack : -1,
+            progress.ack, progress.consumed, progress.started);
+    }
     // the engine's own table of players and users, a line whenever it changes: once the level has
     // made the players, the local user has to be player p = its peer (the others have no user here)
     static int32_t table[8];                   // this thread only

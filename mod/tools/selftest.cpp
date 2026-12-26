@@ -733,17 +733,21 @@ static int TestH1Glue(const wchar_t* path) {
                 holder[1] = img + H1N_TYPE_RAW;
                 // the engine passes an int: whatever is in the upper half must not matter
                 dispatch(sink, p | (p == 1 ? 0x5A5A000000000000ll : 0), 1, 0, holder);
+                if (p > 1 && (*queued != kOld || sink[0x69] || *(int32_t*)(sink + 0x64) != -1)) {
+                    printf("FAIL records retired before guest 1 loaded\n");
+                    ++fails;
+                }
                 if (!g_h1n.net.have[p] || g_h1n.net.stRaw[p] != 1 || memcmp(g_h1n.net.raw[p], &g_wRaw[p], hq_h1::kRawSize) != 0) {
                     printf("  FAIL %d players: the RAW input of guest %d is not kept\n", machines, p);
                     ++fails;
                 }
             }
             // the queue keeps what the slowest guest may still ask for: two players - the stock branch
-            // prunes with guest 1's 996 (989..996 go); three - the mod prunes with guest 2's 992 (four
-            // go); four - guest 3 has 988 and nothing goes
+            // prunes with the minimum only once guest 1 arrives last.
             const uint8_t wantPause = machines > 2 ? 1 : 0, wantStarted = machines > 3 ? 0 : 1;
             const int wantQueued = kFirst - (machines == 2 ? 997 : machines == 3 ? 993 : 989);
-            const uint32_t wantPruned = machines == 3 ? 4 : 0;
+            // Guest 1 arrives last. Until then no record can be retired.
+            const uint32_t wantPruned = 0;
             if (g_m.dispatched != 1 || sink[0x68] != wantPause || sink[0x69] != wantStarted || *queued != wantQueued ||
                 g_h1n.net.stPruned != wantPruned) {
                 printf("  FAIL %d players, combined state: stock branch ran %d times, pause %u, started %u, %d records left,"
@@ -756,7 +760,7 @@ static int TestH1Glue(const wchar_t* path) {
                 // its number: above the guest's own (101) and above what the branch kept from the worlds before
                 // (the glue's static at sink+0x60 outlives a session; the mod's counter starts anew with each)
                 const int32_t wantSeq = (sinkBefore > 101 ? sinkBefore : 101) + 1;
-                if (seen->ack != kFirst - 4 * (machines - 1) || seen->mask != 0 || seen->seq != wantSeq ||
+                if (seen->x34 != kFirst - 4 * (machines - 1) - 1 || seen->ack != kFirst - 4 * (machines - 1) || seen->mask != 0 || seen->seq != wantSeq ||
                     memcmp(seen->action, g_wRaw[1].action, hq_h1::kAction) != 0 || seen->pause != 0 || seen->started != 1) {
                     printf("  FAIL %d players: the stock branch got ack %d, mask %llx, seq %d, pause %u, started %u (want %d, 0,"
                            " %d, 0, 1)\n", machines, seen->ack, (unsigned long long)seen->mask, seen->seq, (unsigned)seen->pause,
@@ -874,7 +878,8 @@ static int TestH1Glue(const wchar_t* path) {
             if (link)
                 sscanf(link, "link to peer 1: known, state 2, window %*d, last packet sent %d ms ago, received %d ms ago",
                        &txAge, &rxAge);
-            if (g_h1LogCount != 1 || !strstr(g_h1Log[0], "net4: host") || !strstr(g_h1Log[0], "records sent 12/") ||
+            if (g_h1LogCount != (machines > 2 ? 2 : 1) ||
+                H1Logged("halo1 progress:") != (machines > 2 ? 1 : 0) || !strstr(g_h1Log[0], "net4: host") || !strstr(g_h1Log[0], "records sent 12/") ||
                 !strstr(g_h1Log[0], wantGates) || !link ||
                 txAge < 30000 || txAge > 30100 || rxAge < 20000 || rxAge > 20100) {
                 printf("  FAIL %d players: %d log lines, first \"%s\"\n", machines, g_h1LogCount, g_h1LogCount ? g_h1Log[0] : "");
@@ -902,6 +907,15 @@ static int TestH1Glue(const wchar_t* path) {
             // ---- every guest reads what it was sent, pops the records, merges them into its blob
             for (int p = 1; p < machines; ++p) {
                 H1World(p, machines);
+                if (machines > 2) {
+                    g_h1n.threshold = machines;
+                    H1nSessionFix(nullptr);
+                    if (!g_h1n.net.active || g_h1n.net.role != p) {
+                        printf("FAIL guest %d decoder inactive before first tick\n", p);
+                        ++fails;
+                    }
+                    g_h1n.threshold = 0;
+                }
                 tick();
                 const uint8_t wantGuests = (uint8_t)(((1 << machines) - 2) & ~(1 << p));
                 if (!g_h1n.net.active || g_h1n.net.role != p || g_h1n.net.guests != wantGuests) {
@@ -1122,6 +1136,7 @@ static int TestH1Glue(const wchar_t* path) {
         }
         // through the hook at FUN_1804150f0, as the stock session setup calls it: a guest of peer 2
         // that the stock code just made "the client" of two players
+        g_h1n.startedSession = 0; // new test, same session storage as the early-load test
         const void (*sessionFix)(void*) = (const void (*)(void*))H1nAt(H1N_SESSION_FIX);
         H1World(2, 3);
         *(int32_t*)(img + H1_IS_CLIENT) = 1;                          // what FUN_180067ab0 stored
@@ -1896,6 +1911,16 @@ static int TestH1Net() {
     Unify(net, u);
     check(u.guests == 3 && u.pause == 1 && u.started == 0 && u.ack == 90,
           "pause OR, started AND, smallest acknowledgement");
+    net.guests = 0x0e;
+    net.have[2] = 0;
+    r3->started = 1;
+    Unify(net, u);
+    check(u.ack == -1 && u.started == 0 && u.consumed == -1, "late guest protects the first record");
+    net.have[2] = 1;
+    r2->ack = 1; r2->x34 = 0; r1->x34 = 99; r3->x34 = 149;
+    Unify(net, u);
+    check(u.ack == 1 && u.started == 1 && u.consumed == 0, "late guest advances from its own first input");
+    net.guests = 0;
     net.have[2] = 0;      // guest 2 left
     Unify(net, u);
     check(u.guests == 2 && u.pause == 0 && u.ack == 100, "a guest that left does not count");

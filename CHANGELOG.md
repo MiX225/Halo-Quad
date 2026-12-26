@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.14-h1.14 - 2026-12-26 (experimental)
+
+- Keep records until all joined guests have reported their first input. Use the
+  slowest consumer for the host's 64-record flow window. Activate guest decoding
+  at game entry before the first simulation tick. In h1.13 the last guest
+  sent controls but its simulation remained at tick 1. Log per-peer acknowledgements.
+  Live test pending. The exit hang has not been isolated.
+
 ## v0.14-h1.13 - 2026-12-26 (experimental)
 
 - All h1.12 machines submitted MatchmakeGameStart with three players but never
