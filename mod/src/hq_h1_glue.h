@@ -91,6 +91,12 @@ struct H1Net {
     void (*squad)(void*, void*, void*, void*, int32_t*);
     void (*join)(void*, void*, void*);
     void (*host)(void*, void*, void*, void*);
+    uint16_t (*enqueue)(void*, uint64_t*, int, void*, int);
+    void (*inbox)(void*, int);
+    void (*pack)(void*, int);
+    volatile LONG tracing;
+    volatile LONG samples[3][4];
+    volatile LONG lastSample[3][4][3];
     void (*announce)(void*, void*);
     // what the trace last wrote down (the engine thread writes it, the worker thread only reads)
     int32_t threshold;          // the "at least N players" of the game start (0 = the hook has not run)
@@ -447,15 +453,75 @@ static void H1nTraceLine(const char* what) {
 static void H1nMatchmake(void* self, void* a, void* b, void* c, void* d) {
     if (g_h1n.installed && g_optH1Net) {
         ++g_h1n.matchmakes;
+        for (auto& row : g_h1n.samples)
+            for (auto& count : row) InterlockedExchange(&count, 0);
+        for (auto& row : g_h1n.lastSample)
+            for (auto& machine : row)
+                for (auto& key : machine) InterlockedExchange(&key, 0);
+        InterlockedExchange(&g_h1n.tracing, 1);
         __try {
             H1nSetThreshold();
             H1nTraceLine("the script starts the match");
         } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
     g_h1n.matchmake(self, a, b, c, d);
+    InterlockedExchange(&g_h1n.tracing, 0);
 }
 
-// ---- the launch trace: six hooks that write lines and always call the stock code (kH1nTrace)
+// Only during matchmaking. Machine indices are local to M, not lobby or peer IDs.
+// pack is a queue snapshot before serialization, not proof of wire delivery.
+static void H1nInspectQueue(void* membership, int machine, int stage) {
+    if (!g_h1n.tracing || (unsigned)machine >= 4) return;
+    __try {
+        uint8_t* m = (uint8_t*)membership;
+        int local = *(int*)(m + 0x30);
+        int src = stage == 1 ? machine : local;
+        int count = *(int*)(m + 0x50);
+        if (src < 0 || src >= count || machine >= count || count > 32) return;
+        uint8_t* records = *(uint8_t**)(m + 0x48);
+        if (!records) return;
+        uint8_t* r = records + src * 0x118;
+        uint8_t* q = *(uint8_t**)(r + 0xb0);
+        int n = *(int*)(r + 0xb8);
+        if (!q || n <= 0 || n > *(int*)(r + 0xbc)) return;
+        volatile LONG* budget = &g_h1n.samples[stage][machine];
+        if (*budget >= 12) return;
+        int sync = *(int*)H1nAt(0x2D603A4), accept = *(int*)H1nAt(0x2D603A0);
+        for (int i = stage == 0 ? n - 1 : 0; i < n && (stage == 0 || i < 64); ++i) {
+            uint8_t* e = q + i * 0x50;
+            int id = *(int*)e;
+            if (id != sync && id != accept && (stage != 1 || i || *budget >= 2)) continue;
+            // Suppress repeated polls of the same queue head.
+            int kind = id == sync ? 0 : id == accept ? 1 : 2;
+            LONG key = 1 + *(uint16_t*)(e + 4);
+            if (InterlockedExchange(&g_h1n.lastSample[stage][machine][kind], key) == key) continue;
+            if (InterlockedIncrement(budget) > 12) break;
+            Log("halo1 handshake: %s local %d machine %d flags %x host %d last %u slot %d/%d %s id %d seq %u pending %llx target %llx ack %llx",
+                stage == 0 ? "queued" : stage == 1 ? "inbox" : "pack", local, machine,
+                *(unsigned*)(records + machine * 0x118), *(int*)(m + 0x34), (unsigned)*(uint16_t*)(r + 0x98),
+                i, n, id == sync ? "sync" : id == accept ? "accept" : "head", id,
+                (unsigned)*(uint16_t*)(e + 4), *(uint64_t*)(e + 16), *(uint64_t*)(e + 24), *(uint64_t*)(e + 40));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+static uint16_t H1nEnqueue(void* m, uint64_t* mask, int id, void* data, int arg) {
+    uint16_t result = g_h1n.enqueue(m, mask, id, data, arg);
+    if (g_h1n.tracing) {
+        __try { H1nInspectQueue(m, *(int*)((uint8_t*)m + 0x30), 0); }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    return result;
+}
+static void H1nInbox(void* m, int machine) {
+    H1nInspectQueue(m, machine, 1);
+    g_h1n.inbox(m, machine);
+}
+static void H1nPack(void* m, int machine) {
+    H1nInspectQueue(m, machine, 2);
+    g_h1n.pack(m, machine);
+}
+
+// ---- the launch trace: hooks that write lines and always call the stock code (kH1nTrace)
 static void H1nMccEvent(void* self, int32_t code, void* arg) {
     if (g_h1n.installed && code >= 0 && code < 256) {
         const uint32_t now = GetTickCount();
@@ -1138,6 +1204,9 @@ static void H1InstallNet(uint8_t* base) {
     trace[H1NH_SQUAD] = (void*)H1nSquad;           traceOrig[H1NH_SQUAD] = (void**)&g_h1n.squad;
     trace[H1NH_JOIN] = (void*)H1nJoin;             traceOrig[H1NH_JOIN] = (void**)&g_h1n.join;
     trace[H1NH_HOST] = (void*)H1nHost;             traceOrig[H1NH_HOST] = (void**)&g_h1n.host;
+    trace[H1NH_QUEUE] = (void*)H1nEnqueue; traceOrig[H1NH_QUEUE] = (void**)&g_h1n.enqueue;
+    trace[H1NH_INBOX] = (void*)H1nInbox;   traceOrig[H1NH_INBOX] = (void**)&g_h1n.inbox;
+    trace[H1NH_PACK] = (void*)H1nPack;     traceOrig[H1NH_PACK] = (void**)&g_h1n.pack;
     trace[H1NH_ANNOUNCE] = (void*)H1nAnnounce;     traceOrig[H1NH_ANNOUNCE] = (void**)&g_h1n.announce;
     for (size_t i = 0; i < H1N_TRACE_COUNT; ++i) {
         const H1nTrace& t = kH1nTrace[i];

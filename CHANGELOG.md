@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.14-h1.9 - 2026-12-26 (experimental, diagnostic only)
+
+- Trace membership sequence initialization and join acceptance during matchmaking.
+  Compare enqueue, pre-serialization and incoming queues by local machine and sequence.
+  The h1.8 timeout and player threshold are unchanged. Three-player play remains unverified.
+
 ## Unreleased - experimental Halo 1 branch (h1-experimental)
 
 Not part of the Halo 2 beta: this branch is where Halo 1 support is being built. It is off by

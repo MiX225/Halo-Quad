@@ -532,6 +532,36 @@ static int TestH1Glue(const wchar_t* path) {
     g_h1n.join = MockJoin;
     g_h1n.host = MockHost;
     g_h1n.announce = MockAnnounce;
+    {
+        uint8_t m[0x190] = {}, records[0x118 * 3] = {}, events[0x50 * 2] = {};
+        int* sync = (int*)(img + 0x2D603A4);
+        int* accept = (int*)(img + 0x2D603A0);
+        const int oldSync = *sync, oldAccept = *accept;
+        *sync = 91; *accept = 92;
+        *(int*)(m + 0x50) = 3;
+        *(uint8_t**)(m + 0x48) = records;
+        uint8_t* r = records + 2 * 0x118;
+        *(uint8_t**)(r + 0xb0) = events;
+        *(int*)(r + 0xb8) = *(int*)(r + 0xbc) = 2;
+        *(int*)events = 91;
+        *(uint16_t*)(events + 4) = 65535;
+        *(int*)(events + 0x50) = 92;
+        *(uint64_t*)(events + 0x50 + 24) = 4;
+        g_h1LogCount = 0;
+        g_h1n.tracing = 1;
+        H1nInspectQueue(m, 3, 1);
+        H1nInspectQueue(m, 2, 1);
+        H1nInspectQueue(m, 2, 1);
+        g_h1n.tracing = 0;
+        H1nInspectQueue(m, 2, 1);
+        *sync = oldSync; *accept = oldAccept;
+        if (g_h1LogCount != 2 || H1Logged("sync id 91 seq 65535") != 1 ||
+            H1Logged("accept id 92 seq 0 pending 0 target 4") != 1) {
+            printf("FAIL handshake: wrong machine, sequence or destination\n");
+            ++fails;
+        }
+        g_h1LogCount = 0;
+    }
     // the record type's storage comes from the mock (the engine's allocator is not running)
     void** recVtable = *(void***)(img + H1N_TYPE_REC);
     recVtable[0] = (void*)MockCreate;
