@@ -83,6 +83,8 @@ struct H1Net {
     void (*flush)(void*);
     void (*erase)(void*, int32_t, int32_t);
     void (*sessionFix)(void*);
+    int (*nextReady)(void*);
+    LONG extraLaunchPackets;
     void (*matchmake)(void*, void*, void*, void*, void*);   // FUN_180065f70: ExternalPerformMatchmake
     // the launch trace (kH1nTrace): traced = how many of its hooks are in
     int traced;
@@ -450,9 +452,34 @@ static void H1nTraceLine(const char* what) {
 }
 
 // FUN_180065f70(this, the map's holder, ?, ?, ?) - five arguments, the fifth on the stack
+// The periodic caller flushes exactly one selected packet. The selector stamps
+// the channel before returning, so calling it again within this pass lets the
+// next eligible channel run. Never select again with an unflushed packet.
+static int H1nLaunchPass(void* m, const void* ret) {
+    int peer = g_h1n.nextReady(m);
+    const int players = g_h1n.threshold;
+    if (peer < 0 || !g_h1n.installed || !g_h1n.tracing || players < 3 || players > 4 ||
+        ret != H1nAt(H1N_READY_RET)) return peer;
+    for (int pass = 1; pass < players - 1; ++pass) {
+        g_h1n.flush(m);
+        *(int32_t*)H1nAt(H1N_FLUSHED) = -1;
+        const int previous = peer;
+        peer = g_h1n.nextReady(m);
+        if (peer < 0) break; // caller has nothing left to flush
+        if (InterlockedIncrement(&g_h1n.extraLaunchPackets) <= 8)
+            Log("halo1 handshake: extra launch packet peer %d after peer %d", peer, previous);
+        if (peer == previous) break;
+    }
+    return peer; // caller owns the last open packet
+}
+static int H1nNextReady(void* m) {
+    return H1nLaunchPass(m, _ReturnAddress());
+}
+
 static void H1nMatchmake(void* self, void* a, void* b, void* c, void* d) {
     if (g_h1n.installed && g_optH1Net) {
         ++g_h1n.matchmakes;
+        g_h1n.extraLaunchPackets = 0;
         for (auto& row : g_h1n.samples)
             for (auto& count : row) InterlockedExchange(&count, 0);
         for (auto& row : g_h1n.lastSample)
@@ -1184,6 +1211,7 @@ static void H1InstallNet(uint8_t* base) {
     hooks[H1NH_MERGE] = stub;                    origs[H1NH_MERGE] = NULL;     // the stub never calls it
     hooks[H1NH_GATE] = (void*)H1nGate;           origs[H1NH_GATE] = (void**)&g_h1n.gate;
     hooks[H1NH_SESSION] = (void*)H1nSessionFix;  origs[H1NH_SESSION] = (void**)&g_h1n.sessionFix;
+    hooks[H1NH_NEXT_READY] = (void*)H1nNextReady; origs[H1NH_NEXT_READY] = (void**)&g_h1n.nextReady;
     hooks[H1NH_MATCHMAKE] = (void*)H1nMatchmake; origs[H1NH_MATCHMAKE] = (void**)&g_h1n.matchmake;
     bool ok = true;
     for (size_t i = 0; i < H1N_HOOK_COUNT; ++i) {

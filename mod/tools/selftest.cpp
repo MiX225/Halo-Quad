@@ -240,6 +240,19 @@ static void MockSquad(void*, void*, void*, void*, int32_t* out) {               
 static void MockJoin(void*, void*, void*) { ++g_m.joins; }                          // FUN_180226be0
 static void MockHost(void*, void*, void*, void*) { ++g_m.hosts; }                   // FUN_180226fd0
 static void MockAnnounce(void*, void*) { ++g_m.announces; }                         // FUN_180227ed0
+struct LaunchQueue { int ready, selected, sent, open, errors; };
+static int MockReady(void* m) {
+    LaunchQueue* q = (LaunchQueue*)m;
+    if (q->open) ++q->errors;
+    if (q->selected >= q->ready) return -1;
+    return q->open = ++q->selected;
+}
+static void MockLaunchFlush(void* m) {
+    LaunchQueue* q = (LaunchQueue*)m;
+    if (!q->open || q->open != q->sent + 1) ++q->errors;
+    ++q->sent;
+    q->open = 0;
+}
 static void MockFlush(void*) { ++g_m.flushes; }
 static void MockBitsWrite(void* bits, uint32_t value, uint32_t count) { ((H1TBits*)bits)->Put(value, BitsOf(count)); }
 static void MockBitsRead(void* bits, uint32_t* out, uint32_t count) { *out = ((H1TBits*)bits)->Get(BitsOf(count)); }
@@ -522,6 +535,32 @@ static int TestH1Glue(const wchar_t* path) {
     g_h1n.bitsRead = MockBitsRead;
     // installed through the byte-returning pointer: the hook must look at the low byte only
     g_h1n.gate = (uint8_t (*)(void*, int32_t))MockGate;
+    {
+        const uint8_t pumpCall[] = {0xe8,0xf7,0xe9,0xdd,0xff,0x3b,0xc6,0x74,0x0f};
+        if (memcmp(img + H1N_READY_RET - 5, pumpCall, sizeof(pumpCall))) {
+            printf("FAIL launch pump call site\n");
+            ++fails;
+        }
+        g_h1n.nextReady = MockReady;
+        g_h1n.flush = MockLaunchFlush;
+        struct Case { int players, ready, active, pump, expected; };
+        const Case cases[] = {{3,2,1,1,2},{4,3,1,1,3},{4,1,1,1,1},{4,0,1,1,0},
+                              {2,3,1,1,1},{3,3,0,1,1},{4,3,1,0,1},{3,3,1,1,2}};
+        for (auto c : cases) {
+            LaunchQueue q = {c.ready,0,0,0,0};
+            g_h1n.threshold = c.players;
+            g_h1n.tracing = c.active;
+            int peer = H1nLaunchPass(&q, c.pump ? img + H1N_READY_RET : nullptr);
+            if (peer >= 0) MockLaunchFlush(&q);
+            if (q.sent != c.expected || q.open || q.errors) {
+                printf("FAIL launch pump for %d players: sent %d expected %d errors %d\n",
+                       c.players, q.sent, c.expected, q.errors);
+                ++fails;
+            }
+        }
+        g_h1n.threshold = g_h1n.tracing = 0;
+        g_h1LogCount = 0;
+    }
     g_h1n.flush = MockFlush;
     g_h1n.erase = MockErase;
     g_h1n.sessionFix = MockSessionFix;

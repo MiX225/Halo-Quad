@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.14-h1.10 - 2026-12-26 (experimental)
+
+- During three- and four-player matchmaking, let the periodic membership pump
+  serve up to one ready packet per remote player. In both h1.9 runs the host
+  queued sync and accept for machine 2 but only prepared packets for machine 1.
+  Keep the original scheduler, readiness checks and timeout. Online test pending.
+
 ## v0.14-h1.9 - 2026-12-26 (experimental, diagnostic only)
 
 - Trace membership sequence initialization and join acceptance during matchmaking.
