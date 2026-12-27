@@ -1042,16 +1042,32 @@ static void H1nPostMerge(uint8_t* blob, uint32_t* mask) {
 static void H1nSkins() {
     uint8_t* flag = H1nAt(H1_SKINS_HAVE);
     if (!*flag) return;
-    uint8_t* players = H1nAt(H1_PLAYERS);
-    const int count = *(int16_t*)(players + 0x20);
-    uint8_t* const records = players + *(int32_t*)(players + 0x34);
-    hq_h1::Net& n = g_h1n.net;
-    for (int p = 0; p < hq_h1::kPlayers; ++p) {
-        if (p == n.role || p >= count || !(n.skinsHave & (1u << p))) continue;
-        memcpy(records + (size_t)p * H1_PLAYER_SIZE + 0xAE, n.skins[p], hq_h1::kSkins);
-        n.skinsApplied |= (uint8_t)(1u << p);
+    // Consume before the stock tick computes its two-player index (1 - local peer).
+    *flag = 0;
+    __try {
+        // FUN_180056770: DAT_181c40480 holds a pointer, replaced on map changes.
+        uint8_t* players = (uint8_t*)H1nU64(H1_PLAYERS);
+        if (!players) return;
+        const int count = *(int16_t*)(players + 0x20);
+        const int stride = *(uint16_t*)(players + 0x22);
+        const int offset = *(int32_t*)(players + 0x34);
+        if (count <= 0 || count > 16 || stride != H1_PLAYER_SIZE ||
+            offset < 0x38 || offset > 0x10000) {
+            Log("halo1 skins: skipped array count %d stride %x offset %x", count, stride, offset);
+            return;
+        }
+        hq_h1::Net& n = g_h1n.net;
+        for (int p = 0; p < hq_h1::kPlayers && p < count; ++p) {
+            if (p == n.role || !(n.skinsHave & (1u << p))) continue;
+            uint8_t* record = players + offset + p * stride;
+            if (!*(uint16_t*)record) continue; // unused datum
+            memcpy(record + 0xAE, n.skins[p], hq_h1::kSkins);
+            n.skinsApplied |= (uint8_t)(1u << p);
+        }
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ?
+                EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        Log("halo1 skins: player array unavailable, skipped cosmetic update");
     }
-    *flag = 0;                                // the stock code would write the last skins into one player
 }
 
 static int64_t H1nTick() {

@@ -29,7 +29,7 @@
 #define H1_MCC_IFACE       0x02E3B9A0   // -> MCC's interface object (0 = not under MCC)
 #define H1_USER_GLOBALS    0x02EA2D90   // UNVERIFIED layout (the log read garbage here on 2026-12-20): player -> user
                                         //   at +4+4p, user -> player at +0xB8+4u (-1 = none)
-#define H1_PLAYERS         0x01C40480   // the player array: count +0x20 (u16), index stride +0x22 (u16), data
+#define H1_PLAYERS         0x01C40480   // pointer to the player array: count +0x20 (u16), index stride +0x22 (u16), data
                                         //   offset +0x34 (i32, from the array object); records of 0xC20 bytes, one
                                         //   per player: skin +0xAE (0xF bytes) - as the stock coop tick reads it
                                         //   (FUN_180056770, 2026-12-22); owner +0x1A, index +0x1B not checked

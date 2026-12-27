@@ -294,6 +294,7 @@ static uint8_t* g_wImg;
 static hq_h1::Raw g_wRaw[4];              // the guests' RAW inputs, as their machines would send them
 
 // A game of `machines` players seen by `role` (0 = host); the peers sit in the records g_wMap says
+alignas(8) static uint8_t testPlayers[0x40 + 4 * H1_PLAYER_SIZE];
 static void H1World(int role, int machines) {
     int records = 0;
     for (int p = 0; p < machines; ++p) records = g_wMap[p] + 1 > records ? g_wMap[p] + 1 : records;
@@ -366,11 +367,13 @@ static void H1World(int role, int machines) {
     *(int32_t*)(img + H1N_FLUSHED) = 0;
     *(uint8_t*)(img + H1_SKINS_HAVE) = 0;
     // the player array: four records right behind the array object
-    uint8_t* players = img + H1_PLAYERS;
+    uint8_t* players = testPlayers;
+    *(uint8_t**)(img + H1_PLAYERS) = players;
     memset(players, 0, 0x40 + 4 * H1_PLAYER_SIZE);
     *(int16_t*)(players + 0x20) = 4;
     *(int16_t*)(players + 0x22) = H1_PLAYER_SIZE;
     *(int32_t*)(players + 0x34) = 0x40;
+    for (int i = 0; i < machines; ++i) players[0x40 + i * H1_PLAYER_SIZE] = 1;
     g_h1n.net.active = 0;                                           // a new session begins
     g_h1n.failed = 0;
 }
@@ -698,7 +701,7 @@ static int TestH1Glue(const wchar_t* path) {
     const FnH1Tick tick = (FnH1Tick)(void*)H1nAt(H1N_TICK);
     const FnH1Resend resend = (FnH1Resend)(void*)H1nAt(H1N_RESEND);
     int32_t* const queued = (int32_t*)(img + H1N_OUT_QUEUE + 8);
-    uint8_t* const players = img + H1_PLAYERS + 0x40;
+    uint8_t* const players = testPlayers + 0x40;
     const int kFirst = 1000;                                        // the first record the host builds
     const int kOld = 11;                                            // unacknowledged records already in the queue
 
@@ -1063,6 +1066,24 @@ static int TestH1Glue(const wchar_t* path) {
             if (memcmp(players + 0xAE, skins, hq_h1::kSkins) != 0 ||
                 memcmp(players + H1_PLAYER_SIZE * (machines - 1) + 0xAE, skins, hq_h1::kSkins) == 0) {
                 printf("  FAIL %d players: on a guest the host's skins must land in player 0's record only\n", machines);
+                ++fails;
+            }
+            // Map change: no player array, then a different array in the same session.
+            *(uint8_t**)(img + H1_PLAYERS) = nullptr;
+            *H1nAt(H1_SKINS_HAVE) = 1;
+            tick();
+            if (!g_h1n.net.active || g_m.tickFlag) {
+                printf("  FAIL missing player array interrupted transport\n");
+                ++fails;
+            }
+            alignas(8) static uint8_t nextPlayers[sizeof(testPlayers)];
+            memcpy(nextPlayers, testPlayers, sizeof(testPlayers));
+            memset(nextPlayers + 0x40 + 0xAE, 0, hq_h1::kSkins);
+            *(uint8_t**)(img + H1_PLAYERS) = nextPlayers;
+            *H1nAt(H1_SKINS_HAVE) = 1;
+            tick();
+            if (!g_h1n.net.active || memcmp(nextPlayers + 0x40 + 0xAE, skins, hq_h1::kSkins)) {
+                printf("  FAIL replacement player array not used\n");
                 ++fails;
             }
             // an input from a machine that is not in the game: with one guest it can only be that guest,
