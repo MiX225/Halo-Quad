@@ -94,6 +94,8 @@ static void Log(const char* fmt, ...) {
     va_end(ap);
 }
 
+static bool g_logAlways = false;
+
 static void OpenLog(wchar_t* path, size_t cch) {
     wchar_t dir[MAX_PATH];
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", dir, MAX_PATH);
@@ -101,7 +103,7 @@ static void OpenLog(wchar_t* path, size_t cch) {
     _snwprintf_s(path, cch, _TRUNCATE, L"%s\\HaloQuad", dir);
     CreateDirectoryW(path, NULL);
     _snwprintf_s(path, cch, _TRUNCATE, L"%s\\HaloQuad\\haloquad.log", dir);
-    g_log = _wfopen(path, L"a");
+    g_log = _wfopen(path, g_logAlways ? L"a" : L"w");
     if (g_log) setvbuf(g_log, NULL, _IONBF, 0);
 }
 
@@ -2424,6 +2426,7 @@ static void LoadOptions() {
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", dir, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) return;
     _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\HaloQuad\\haloquad.ini", dir);
+    g_logAlways = GetPrivateProfileIntW(L"haloquad", L"LogAlways", 0, path) == 1;
     g_optH2Patch = GetPrivateProfileIntW(L"haloquad", L"h2_patch", 1, path) != 0;
     g_optPollMs = (int)GetPrivateProfileIntW(L"haloquad", L"poll_ms", 1, path);
     if (g_optPollMs < 1) g_optPollMs = 1;
@@ -2517,8 +2520,8 @@ static BOOL CALLBACK StartOnce(PINIT_ONCE, PVOID, PVOID*) {
     else AllowThunks();
     g_t0 = GetTickCount64();
     wchar_t path[MAX_PATH] = L"";
-    OpenLog(path, MAX_PATH);
     LoadOptions();
+    OpenLog(path, MAX_PATH);
     HqHookLog = Log;
     wchar_t self[MAX_PATH] = L"";
     GetModuleFileNameW((HMODULE)&__ImageBase, self, MAX_PATH);

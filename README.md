@@ -36,6 +36,8 @@ Every player in the lobby has to do this, with the same version of the mod.
 4. No settings file is needed. To change a setting, put `haloquad.ini` into
    `%LOCALAPPDATA%\HaloQuad\` (all values in the kit's ini are the defaults).
 
+Each MCC launch starts a fresh log by default (`LogAlways = 0`). To keep previous sessions, set `LogAlways = 1` under `[haloquad]` in `%LOCALAPPDATA%\HaloQuad\haloquad.ini` before launching MCC.
+
 To check the installation, open `%LOCALAPPDATA%\HaloQuad\haloquad.log` after starting MCC:
 
 ```
