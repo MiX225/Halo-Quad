@@ -23,6 +23,12 @@
 #include "../src/hq_vtlog.h"
 #include "../src/hq_h1_offsets.h"
 #include "../src/hq_h1.h"
+#include "../src/hq_h2_gfx.h"
+#include "../src/hq_gfx_trial.h"
+#include "../src/hq_a30.h"
+#include "../src/hq_matrix.h"
+#include "../src/hq_sfx.h"
+#include "../src/hq_gfx_files.h"
 #include "../src/hq_h1_net.h"
 
 // ================================================================================================
@@ -32,7 +38,10 @@
 // signature rows that hold addresses, the three event type objects, nine hooks on the real
 // prologue bytes. Needs the file as the fourth argument.
 // ================================================================================================
+static int g_optH1Resume = 1;
+static int g_optH1Pass;
 static int g_optH1Net = 1;
+static unsigned g_h1RetryMs = 0; // original transport regression fixtures
 static void Log(const char* fmt, ...);
 #include "../src/hq_h1_glue.h"
 
@@ -285,6 +294,7 @@ static uint8_t g_wT[0x80], g_wTCh[5 * H1M_MACHINE_SIZE], g_wConn[5 * 0x38], g_wS
 // (FUN_1803f2480, then FUN_1801ce5b0), and on the host a guest that came back takes a free record.
 // v0.14-h1.6 and before handed the gate the record where it wants the peer - the same number with
 // two players only. Layout 0 (the stock two-player shape): record = peer. Layout 1: as the engine.
+static DWORD WINAPI TestStreamClock() { return 8000; }
 static int g_wMap[4];
 static void H1Layout(int layout, int machines) {
     for (int p = 0; p < 4; ++p) g_wMap[p] = layout == 0 ? p : p == 0 ? 0 : p == 1 ? machines : p - 1;
@@ -497,7 +507,7 @@ static int TestH1Glue(const wchar_t* path) {
     g_optH1Net = 1;
     H1InstallNet(img);
     const int installed = H1Logged("installed at");
-    const int wantHooks = (int)H1N_HOOK_COUNT + (int)H1N_TRACE_COUNT;
+    const int wantHooks = (int)H1N_HOOK_COUNT + (int)H1N_TRACE_COUNT + 4;
     if (!g_h1n.installed || g_h1n.traced != (int)H1N_TRACE_COUNT || installed != wantHooks || g_h1LogCount != wantHooks) {
         printf("FAIL installer: installed = %d, %d of %d trace hooks, %d hook lines of %d, %d lines in all\n",
                g_h1n.installed, g_h1n.traced, (int)H1N_TRACE_COUNT, installed, wantHooks, g_h1LogCount);
@@ -521,6 +531,55 @@ static int TestH1Glue(const wchar_t* path) {
         printf("halo1 transport self-test: FAILED (the hooks are not in)\n");
         VirtualFree(img, 0, MEM_RELEASE);
         return fails;
+    }
+
+    // Test the actual campaign gate and selector with a single available start.
+    {
+        const auto saved = g_h1n.base;
+        const auto stock = H1StockStart;
+        auto mock = (uint8_t*)VirtualAlloc(NULL, H1_TICK_TIMES + 8, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!mock) return 1;
+        g_h1n.base = mock;
+        int ticks[4] = {};
+        *(int**)H1nAt(H1_TICK_TIMES) = ticks;
+        *(uint64_t*)H1nAt(H1_SCENARIO) = 1;
+        H1StockStart = [](uint32_t id) { return (id & 0xffff) == 0 ? 7 : -1; };
+        for (int role = 0; role <= 1; ++role) {
+            *(int*)H1nAt(H1_IS_CLIENT) = role;
+            *(uint64_t*)H1nAt(H1_SESSION) = 10 + role;
+            *(int*)H1nAt(H1_PLAYER_COUNT) = 2;
+            bool ok = H1ChooseStart(0x10000) == 7 && H1ChooseStart(0x20001) == 7;
+            H1ChooseStart(0);
+            ++ticks[3];
+            ok &= H1ChooseStart(1) == -1;
+            H1ChooseStart(0);
+            ++*(uint64_t*)H1nAt(H1_SESSION);
+            ok &= H1ChooseStart(1) == -1;
+            *(int*)H1nAt(H1_PLAYER_COUNT) = 1;
+            H1ChooseStart(0);
+            ok &= H1ChooseStart(1) == -1;
+            printf("%s CE single start, two players, role %d\n", ok ? "ok" : "FAIL", role);
+            if (!ok) ++fails;
+        }
+        g_h1Starts = {};
+        g_h1StartSession = 0;
+        g_h1n.base = saved;
+        H1StockStart = stock;
+        VirtualFree(mock, 0, MEM_RELEASE);
+    }
+
+    // Call the mapped collector via the hook. An ordinary query must preserve
+    // both XMM arguments, the unit datum and all five stack arguments.
+    {
+        float pos[] = {1, 2, 4};
+        alignas(8) uint8_t list[0x12000] = {};
+        ((H1PillFn)(img + H1_ADD_PILL))(pos, 2.0f, 0.75f, 123, 456, 7, 8, 9, list);
+        if (*(short*)list != 2 || *(short*)(list+2) != 1 || *(int*)(list+8) != 123 ||
+            *(int*)(list+12) != 456 || list[16] != 7 || list[17] != 8 || *(short*)(list+18) != 9 ||
+            *(float*)(list+32) != 0.75f || *(float*)(list+56) != 2.0f) {
+            printf("FAIL CE collision collector forwarding\n");
+            ++fails;
+        }
     }
 
     // Exercise the real binary search through its trampoline with a synthetic
@@ -688,6 +747,91 @@ static int TestH1Glue(const wchar_t* path) {
         }
         g_h1LogCount = 0;
     }
+    // Execute the installed hook AND the mapped stock state-5 branch.
+    // Replace only the imported clock. No live session or socket is needed.
+    {
+        auto clock = (DWORD (WINAPI **)())(img + H1_STREAM_CLOCK);
+        auto savedClock = *clock;
+        *clock = TestStreamClock;
+        auto poll = (decltype(g_h1n.streamPoll))(img + H1_STREAM_POLL);
+        uint8_t packet[256] = {};
+        int checks = 0, bad = 0;
+        for (int layout = 0; layout <= 1; ++layout) for (int role = 0; role < 4; ++role) {
+            H1Layout(layout, 4);
+            H1World(role, 4);
+            H1LoadBegin(H1nU64(H1_SESSION));
+            for (int p = role ? 0 : 1; p < (role ? 1 : 4); ++p) {
+                uint8_t* c = g_wStream + g_wMap[p] * 0xd0 + 0x60;
+                auto check = [&](unsigned elapsed, unsigned age, bool alive) {
+                    memset(c, 0, 0x70);
+                    *(int*)c = 5;
+                    *(uint16_t*)(c+0x18) = 7000;
+                    const uint16_t rx = (uint16_t)(8000 - age);
+                    *(uint16_t*)(c+0x1a) = rx;
+                    g_h1n.loadStart = GetTickCount() - elapsed;
+                    const int bytes = poll(c, packet);
+                    ++checks;
+                    if (*(uint16_t*)(c+0x1a) != rx ||
+                        (alive ? (*(int*)c != 5 || bytes != 33 || *(uint16_t*)(c+0x18) != 8000)
+                               : (*(int*)c != 0 || bytes != -1 || *(int*)(c+0x1c) != 5))) {
+                        ++bad;
+                        printf("FAIL timeout role %d peer %d age %u state %d bytes %d\n",
+                               role, p, age, *(int*)c, bytes);
+                    }
+                };
+                check(19188, 19188, true);
+                check(41000, 41000, true);
+                check(59000, 59000, true);
+                check(60010, 60010, false);
+                check(60010, 500, true);
+                H1LoadEnd("test play");
+                check(20000, 19188, false);
+                H1LoadBegin(H1nU64(H1_SESSION));
+                ++*(uint64_t*)(img + H1_SESSION);
+                check(20000, 19188, false);
+                --*(uint64_t*)(img + H1_SESSION);
+            }
+            H1LoadEnd("test reset");
+        }
+        *clock = savedClock;
+        g_h1LogCount = 0;
+        printf("CE loading timeout: %d checks, %d failed\n", checks, bad);
+        fails += bad;
+    }
+    {
+        H1World(2, 4);
+        auto& h = g_h1n;
+        h.net.role=2; h.net.active=1; h.transition=true;
+        h.loadActive=1; h.loadStart=100; h.loadSession=H1nU64(H1_SESSION);
+        int times[4]={1}, record[27]={};
+        record[25]=20341;
+        auto oldTimes=H1nU64(H1_TICK_TIMES),oldQueue=H1nU64(H1_IN_QUEUE);
+        *(int**)H1nAt(H1_TICK_TIMES)=times;
+        *(int**)H1nAt(H1_IN_QUEUE)=record;
+        *(int*)H1nAt(H1_IN_QUEUE_COUNT)=1064;
+        *(int*)H1nAt(H1_REC_COUNTER)=20340;
+        *(int*)H1nAt(H1_BUFFERED)=0;
+        *(int*)H1nAt(H1_FRAME_DEBT)=3000;
+        *H1nAt(H1_START_FLAG)=1;
+        H1TransitionPoll(110);
+        H1TransitionPoll(1800);
+        int bad=H1nI32(H1_FRAME_DEBT)!=3000;
+        auto e=hq_h1::ExtAt(h.net.ext,20341);
+        e->valid=1; e->number=20341;
+        record[24]=13; H1TransitionPoll(1810);
+        bad+=H1nI32(H1_FRAME_DEBT)!=3000;
+        record[24]=0; H1TransitionPoll(1820);
+        bad+=H1nI32(H1_FRAME_DEBT)!=3000;
+        H1TransitionPoll(3390);
+        bad+=H1nI32(H1_FRAME_DEBT)!=0 || H1nI32(H1_IN_QUEUE_COUNT)!=1064 || H1nI32(H1_REC_COUNTER)!=20340;
+        printf("CE transition replay: %d failed\n",bad);
+        fails+=bad;
+        *(uint64_t*)H1nAt(H1_TICK_TIMES)=oldTimes;
+        *(uint64_t*)H1nAt(H1_IN_QUEUE)=oldQueue;
+        *(int*)H1nAt(H1_IN_QUEUE_COUNT)=0;
+        *(int*)H1nAt(H1_REC_COUNTER)=0;
+        h.loadActive=0; h.transition=false; h.net.active=0;
+    }
     // the record type's storage comes from the mock (the engine's allocator is not running)
     void** recVtable = *(void***)(img + H1N_TYPE_REC);
     recVtable[0] = (void*)MockCreate;
@@ -707,6 +851,7 @@ static int TestH1Glue(const wchar_t* path) {
 
     for (int layout = 0; layout < 2; ++layout) {
         for (int machines = 2; machines <= 4; ++machines) {
+            g_optH1Pass = layout;
             H1Layout(layout, machines);
             // ---- the host gets every guest's input, builds records, sends them
             H1World(0, machines);
@@ -728,6 +873,7 @@ static int TestH1Glue(const wchar_t* path) {
             *(int32_t*)H1nAt(H1_DET_FRAME) = kFirst;
             *(int32_t*)H1nAt(H1_DET_SEQ) = kFirst;
             *(int32_t*)H1nAt(H1N_OUT_BASE) = kFirst - 10;
+            H1LoadBegin(H1nU64(H1_SESSION));
             // guest 2 pauses, guest 3 has not started; the acknowledgements differ (the smallest counts).
             // The inputs arrive from the last guest to the first, so the pruning of guests 2 and 3 is seen
             for (int p = machines - 1; p >= 1; --p) {
@@ -736,6 +882,10 @@ static int TestH1Glue(const wchar_t* path) {
                 holder[1] = img + H1N_TYPE_RAW;
                 // the engine passes an int: whatever is in the upper half must not matter
                 dispatch(sink, p | (p == 1 ? 0x5A5A000000000000ll : 0), 1, 0, holder);
+                if (!!g_h1n.loadActive != (p > 1 || machines == 4)) {
+                    printf("FAIL host loading guard after peer %d of %d\n", p, machines);
+                    ++fails;
+                }
                 if (p > 1 && (*queued != kOld || sink[0x69] || *(int32_t*)(sink + 0x64) != -1)) {
                     printf("FAIL records retired before guest 1 loaded\n");
                     ++fails;
@@ -907,8 +1057,10 @@ static int TestH1Glue(const wchar_t* path) {
                     ++fails;
                 }
             }
+            H1LoadEnd("mock host done");
             // ---- every guest reads what it was sent, pops the records, merges them into its blob
             for (int p = 1; p < machines; ++p) {
+                g_optH1Pass = !layout; // guest INI must be ignored
                 H1World(p, machines);
                 if (machines > 2) {
                     g_h1n.threshold = machines;
@@ -987,6 +1139,14 @@ static int TestH1Glue(const wchar_t* path) {
                     memcpy(mine + 0xC, rec, hq_h1::kAction);
                     memcpy(mine + 0xC + hq_h1::kAction, rec + hq_h1::kAction, hq_h1::kAction);
                     H1nPostMerge(mine, (uint32_t*)(mine + 8));
+                    if (machines > 2 && !!g_h1n.loadActive != (g_h1n.net.stMerged < 2)) {
+                        printf("FAIL guest loading guard after %u merges\n", g_h1n.net.stMerged);
+                        ++fails;
+                    }
+                    if (g_h1n.net.passPlayers != (unsigned)layout) {
+                        printf("FAIL collision setting record %d\n", number);
+                        ++fails;
+                    }
                     for (int q = 2; q < 4; ++q) {
                         const bool present = q < machines && number >= kFirst;
                         memset(want, 0, sizeof(want));
@@ -1176,15 +1336,16 @@ static int TestH1Glue(const wchar_t* path) {
         g_m.fixCalls = 0;
         sessionFix((void*)(uintptr_t)0x1234);
         if (g_m.fixCalls != 1 || H1nI32(H1_IS_CLIENT) != 2 || *(uint16_t*)H1nAt(H1_PLAYER_COUNT) != 3 ||
-            H1Logged("session start: role 1 -> 2, players 2 -> 3 (mcc members 3, own peer 2)") != 1 || g_h1LogCount != 2 ||
+            H1Logged("session start: role 1 -> 2, players 2 -> 3 (mcc members 3, own peer 2)") != 1 || g_h1LogCount != 3 ||
+            H1Logged("halo1 load: waiting up to 60000 ms, role 2 players 3") != 1 ||
             H1Logged("the game starts: stock role 1, players 2, players the session knows 3, own peer 2, mcc players 0, start at 0") != 1) {
-            printf("  FAIL session start hook: stock function ran %d times, role %d, players %d, %d lines (want 2)\n", g_m.fixCalls,
+            printf("  FAIL session start hook: stock function ran %d times, role %d, players %d, %d lines (want 3)\n", g_m.fixCalls,
                    H1nI32(H1_IS_CLIENT), *(uint16_t*)H1nAt(H1_PLAYER_COUNT), g_h1LogCount);
             for (int i = 0; i < g_h1LogCount; ++i) printf("   %s\n", g_h1Log[i]);
             ++fails;
         }
         sessionFix(NULL);                                             // the tick repeats it: nothing is left
-        if (g_m.fixCalls != 2 || g_h1LogCount != 2 || H1nI32(H1_IS_CLIENT) != 2) {
+        if (g_m.fixCalls != 2 || g_h1LogCount != 3 || H1nI32(H1_IS_CLIENT) != 2) {
             printf("  FAIL session start hook: the second call changed something (%d lines)\n", g_h1LogCount);
             ++fails;
         }
@@ -1759,6 +1920,12 @@ static int CheckH1(const wchar_t* path) {
         printf("%-4s %-22s rva %08x\n", ok ? "ok" : "BAD", s.what, s.rva);
         bad += !ok;
     }
+    const auto trial = at(hq_trial::rva, sizeof(hq_trial::stock));
+    if (!trial || memcmp(trial, hq_trial::stock, sizeof(hq_trial::stock))) ++bad;
+    for (auto& site : hq_trial::sites) {
+        const auto p = at(site.offset, sizeof(site.bytes));
+        if (!p || memcmp(p, site.bytes, sizeof(site.bytes))) ++bad;
+    }
     printf("halo1 table: %s (%d mismatches)\n", bad ? "WRONG BUILD OR TABLE" : "matches the file", bad);
     free(d);
     return bad ? 1 : 0;
@@ -1768,6 +1935,16 @@ static int CheckH1(const wchar_t* path) {
 // the way the decompiled code reads it: the log must show exactly what was put in.
 static const uint8_t* g_h1Img;
 static uint64_t g_h1ImgSize;
+static int gfxLines;
+static char gfxLine[512];
+static void CaptureGfx(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(gfxLine, sizeof(gfxLine), fmt, ap);
+    va_end(ap);
+    ++gfxLines;
+}
+
 static bool H1TestRead(const void* addr, void* out, size_t n) {
     uint64_t a = (uint64_t)(uintptr_t)addr;
     if (a < (uint64_t)(uintptr_t)g_h1Img || a + n > (uint64_t)(uintptr_t)g_h1Img + g_h1ImgSize) return false;
@@ -1775,7 +1952,7 @@ static bool H1TestRead(const void* addr, void* out, size_t n) {
     return true;
 }
 
-static int TestH1() {
+static int TestH1(const wchar_t* original, const wchar_t* modded) {
     const uint64_t kSize = 0x2F00000;
     g_h1ImgSize = kSize;
     uint8_t* img = (uint8_t*)calloc(1, (size_t)kSize);
@@ -1794,6 +1971,225 @@ static int TestH1() {
     auto w16 = [&](uint32_t off, uint16_t v) { memcpy(img + off, &v, 2); };
     auto w32 = [&](uint32_t off, int32_t v) { memcpy(img + off, &v, 4); };
     auto w64 = [&](uint32_t off, uint64_t v) { memcpy(img + off, &v, 8); };
+    // Populate the mock runtime with the actual cache header and scenario data.
+    auto replay = [&](const wchar_t* path, const char* expected) {
+        FILE* file = _wfopen(path, L"rb");
+        if (!file) return false;
+        uint8_t* header = img + hq_a30::header;
+        uint8_t* tags = img + 0x100000;
+        uint32_t offset = 0, sc = 0;
+        bool ok = fread(header, 1, 2048, file) == 2048;
+        memcpy(&offset, header + 16, 4);
+        ok = ok && offset < 0x7fffffff && !fseek(file, (long)offset, SEEK_SET) &&
+            fread(tags, 1, 0x100000, file) == 0x100000;
+          if(ok && !strcmp(expected,"workshop"))
+              ok=!fseek(file,(long)offset+0x9b7eac,SEEK_SET) && fread(tags+0x9b7eac,1,1280,file)==1280 &&
+                 !fseek(file,(long)offset+0x1e0d74,SEEK_SET) && fread(tags+0x1e0d74,1,64,file)==64;
+        fclose(file);
+        if (!ok) return false;
+        memcpy(&sc, tags + 60, 4);
+        if (sc < 0x50000000 || sc > 0x500ff000) return false;
+        w64(hq_a30::scenario, (uintptr_t)tags + sc - 0x50000000);
+        w64(hq_a30::tagBase, (uintptr_t)tags);
+        w64(hq_a30::tagOrigin, 0x50000000);
+        hq_a30::Sample sample;
+        sample.Read(H1TestRead, base);
+        printf("a30 replay header=%s bytes=%u starts=%u layout=%s\n",
+               sample.Header(), sample.bytes, sample.count, sample.Starts());
+        if (strcmp(sample.Header(), expected) || strcmp(sample.Starts(), expected)) return false;
+        auto rifle=hq_sfx::Rifle(H1TestRead,base);
+        if(!strcmp(expected,"workshop") && !sample.Rebuilt()){
+            if(rifle!=(uintptr_t)tags+0x1e0d74+40 || !hq_sfx::Adjust(rifle,true) ||
+               hq_sfx::Adjust(rifle,true) || !hq_sfx::Adjust(rifle,false) ||
+               hq_sfx::Adjust(rifle,false)) return false;
+            tags[10280]^=1;
+            if(hq_sfx::Rifle(H1TestRead,base)) return false;
+            tags[10280]^=1;
+            printf("gfx15 rifle gain swap, restore and mismatch guard passed\n");
+        }else if(rifle) return false;
+        hq_h1::State meterState={};
+        meterState.ok=meterState.gfxValid=true;
+        meterState.tick=500;
+        meterState.playerCount=1;
+        meterState.isClient=-1;
+        for(int mode=0;mode<2;++mode){
+            meterState.gfxShown=meterState.gfxWanted=mode;
+            if(!hq_sfx::CanMeasure(meterState,sample)) return false;
+        }
+        meterState.playerCount=2;
+        if(hq_sfx::CanMeasure(meterState,sample)) return false;
+        meterState.playerCount=1;
+        auto stale=sample;
+        stale.valid=false;
+        if(hq_sfx::CanMeasure(meterState,stale)) return false;
+        printf("gfx14.1 meter %s Classic+Anniversary without F3, coop and unload guards: passed\n",expected);
+        uint64_t valid=0,ones=0;
+          uint8_t test[64]={0,1,2};
+          test[63]=1;
+          memcpy(tags,test,sizeof(test));
+          hq_matrix::Bits(H1TestRead,(uint64_t)tags,valid,ones);
+          if(valid!=~4ULL || ones!=((1ULL<<63)|2)) return false;
+          hq_matrix::Bits(H1TestRead,0,valid,ones);
+          if(valid || ones) return false;
+          w64(hq_a30::tagBase, 0);
+        sample.Read(H1TestRead, base);
+        return !sample.valid && !strcmp(sample.Header(), expected);
+    };
+    if (original) check(replay(original, "stock"), "a30 stock identity");
+    if (modded) check(replay(modded, "workshop"), "a30 workshop identity");
+    memset(img, 0, (size_t)kSize);
+    hq_h2_gfx::Trace h2 = {};
+    gfxLines = 0;
+    w64(0xe70db0, 0xffffffffULL);
+    w8(0xe21288, 1);
+    h2.Poll(H1TestRead, CaptureGfx, base, 0, false);
+    check(strstr(gfxLine, "check=0 gate=1") != nullptr, "H2 sentinel requires 64 bits");
+    w64(0xe70db0, UINT64_MAX);
+    h2.Poll(H1TestRead, CaptureGfx, base, 1, false);
+    check(strstr(gfxLine, "bit10=0 check=1") != nullptr, "H2 sentinel");
+    w64(0xe70db0, 0);
+    w8(0xe70dd4, 0x10);
+    w8(0xe21288, 0);
+    h2.Poll(H1TestRead, CaptureGfx, base, 2, true);
+    h2.Poll(H1TestRead, CaptureGfx, base, 3, true);
+    check(gfxLines == 3 && strstr(gfxLine, "tab=1") && strstr(gfxLine, "bit10=1 check=1 gate=0"), "H2 gate and Tab");
+    h2.Poll(H1TestRead, CaptureGfx, base, 1502, false);
+    check(gfxLines == 4 && strstr(gfxLine, "after=1"), "H2 unchanged follow-up");
+    w32(0xe21278, 1);
+    h2.Poll(H1TestRead, CaptureGfx, base, 1503, false);
+    check(strstr(gfxLine, "target=1 applied=0") != nullptr, "H2 pending");
+    w32(0xe21280, 1);
+    h2.Poll(H1TestRead, CaptureGfx, base, 1504, false);
+    check(strstr(gfxLine, "target=1 applied=1") != nullptr, "H2 applied");
+    w64(0x1e8ce68, 0x1234);
+    w8(0x1e8cf58, 1);
+    h2.Poll(H1TestRead, CaptureGfx, base, 1505, false);
+    check(strstr(gfxLine, "iface=1 cf58=1") != nullptr, "H2 interface transition");
+    w64(0x1e8cf88, 123);
+    w64(0x1e91218, 1234);
+    w32(0x1a7ca44, 2);
+    w8(0x1a7cc52, 1);
+    h2.Poll(H1TestRead, CaptureGfx, base, 1506, false);
+    check(strstr(gfxLine, "cf88=1 obj1218=1 phase=2 wait=1") != nullptr, "H2 init markers");
+    h2.Poll(H1TestRead, CaptureGfx, 0, 1506, false);
+    check(strstr(gfxLine, "unavailable") != nullptr, "H2 read failure");
+    uint8_t code[sizeof(hq_trial::stock)];
+    memcpy(code, hq_trial::stock, sizeof(code));
+    int writes = 0, failAt = 0;
+    auto edit = [&](uint8_t* addr, uint8_t from, uint8_t to, const char*) {
+        if (++writes == failAt || *addr != from) return false;
+        *addr = to;
+        return true;
+    };
+    check(hq_trial::Switch(code, true, edit) && !code[hq_trial::branch] && !code[hq_trial::mask], "trial on");
+    check(hq_trial::Switch(code, false, edit) && !memcmp(code, hq_trial::stock, sizeof(code)), "trial restored");
+    failAt = writes + 2;
+    check(!hq_trial::Switch(code, true, edit) && !memcmp(code, hq_trial::stock, sizeof(code)), "trial rollback");
+    code[0] ^= 1;
+    check(!hq_trial::Switch(code, true, edit), "trial rejects unknown code");
+    memcpy(img + hq_trial::rva, hq_trial::stock, sizeof(hq_trial::stock));
+    for (auto& site : hq_trial::sites) memcpy(img + site.offset, site.bytes, sizeof(site.bytes));
+    auto restored = [&]() {
+        for (auto& site : hq_trial::sites)
+            if (memcmp(img + site.offset, site.bytes, sizeof(site.bytes))) return false;
+        return memcmp(img + hq_trial::rva, hq_trial::stock, sizeof(hq_trial::stock)) == 0;
+    };
+    for (int step = 1; step <= 6; ++step) {
+        failAt = writes + step;
+        check(!hq_trial::SwitchAll(img, true, true, edit) && restored(), "gfx8 rollback");
+    }
+    failAt = 0;
+    check(hq_trial::SwitchAll(img, true, true, edit) && img[0x76342] == 0x82 &&
+          img[0x7acc5] == 0 && hq_trial::SwitchAll(img, false, true, edit) && restored(), "gfx8 toggle");
+    for(int step=1;step<=3;++step){
+        failAt=writes+step;
+        check(!hq_trial::SwitchAll(img,true,true,edit,true) && restored(),"gfx16 rollback");
+    }
+    failAt=0;
+    check(hq_trial::SwitchAll(img,true,true,edit,true) && img[0x76342]==0x82 &&
+        img[0x7aca6]==0x82 && img[0x76361]==1 && img[0x7acc5]==1 && img[hq_trial::rva+hq_trial::branch]==0 && img[hq_trial::rva+hq_trial::mask]==1 &&
+        hq_trial::SwitchAll(img,false,true,edit,true) && restored(),"gfx16 byte only");
+    const auto priorWrites=writes;
+    check(hq_trial::SwitchAll(img,true,false,edit,true) && writes==priorWrites+1 &&
+          img[hq_trial::rva+hq_trial::branch]==0 && img[hq_trial::rva+hq_trial::mask]==1 &&
+          img[0x76342]==0x85 && img[0x7aca6]==0x85 &&
+          hq_trial::SwitchAll(img,false,false,edit,true) && restored(),"gfx16.1 frame only restore");
+    img[0x7ac9e] ^= 1;
+    check(!hq_trial::SwitchAll(img, true, true, edit) && img[0x76342] == 0x85, "gfx8 mismatch");
+    hq_h1::State solo = {};
+    solo.ok = solo.gfxValid = true;
+    solo.isClient = -1;
+    solo.tick = solo.playerCount = solo.gfxForceByte = 1;
+    solo.gfxMapValue = 13;
+    solo.gfxMapFlags = 7;
+    check(hq_trial::Eligible(solo), "trial solo");
+    {
+        uint32_t id[]={0x28f390f5,0x49b9668a,0xed01ac8e,0x02761c3b};
+        check(hq_trial::LocalA30(id),"gfx17 local guid");
+        id[3]^=1;
+        check(!hq_trial::LocalA30(id),"gfx17 other guid rejected");
+        auto frame=solo;
+        frame.gfxMapFlags=0;
+        auto introState=frame;
+        introState.tick=0;
+        introState.gfxShown=introState.gfxWanted=1;
+        hq_trial::Early intro={};
+        check(!hq_trial::IntroStart(introState,false,true) && !hq_trial::IntroStart(introState,true,false)
+              && !hq_trial::IntroStart(frame,true,true),"gfx18 reject missing packages, identity or late start");
+        check(intro.Start(true,hq_trial::IntroStart(introState,true,true),false) &&
+              !intro.Start(true,true,false),"gfx18 intro only once");
+        introState.playerCount=2;
+        check(!hq_trial::IntroStart(introState,true,true),"gfx18 reject coop");
+        introState.playerCount=1;
+        introState.gfxMapFlags=7;
+        check(!hq_trial::IntroStart(introState,true,true),"gfx18 reject old flags");
+        check(!hq_trial::FrameStart(frame,false,true) && !hq_trial::FrameStart(frame,true,false) &&
+              !hq_trial::FrameStart(solo,true,true) && hq_trial::FrameStart(frame,true,true),"gfx16.1 package and map guards");
+        frame.playerCount=2;
+        check(!hq_trial::FrameStart(frame,true,true),"gfx16.1 reject coop");
+    }
+    {
+        auto late=solo;
+        late.gfxShown=late.gfxWanted=0;
+        late.tick=900;
+        check(!hq_trial::LateStart(late,true,true,false),"gfx14 F3 alone stays locked");
+        check(!hq_trial::LateStart(late,false,true,true),"gfx14 missing packages");
+        check(!hq_trial::LateStart(late,true,false,true),"gfx14 wrong map");
+        check(hq_trial::LateStart(late,true,true,true),"gfx14 F8 classic");
+        late.playerCount=2;
+        check(!hq_trial::LateStart(late,true,true,true),"gfx14 coop refused");
+        late.playerCount=1;
+        late.tick=0;
+        check(!hq_trial::LateStart(late,true,true,true),"gfx14 load refused");
+        late.tick=900; late.gfxWanted=1;
+        check(!hq_trial::LateStart(late,true,true,true),"gfx14 transition refused");
+    }
+    solo.tick = 0;
+    hq_trial::Early early = {};
+    check(!early.Start(true, false, false) && early.Start(true, hq_trial::Eligible(solo), false),
+          "trial at map detection before first tick");
+    check(!early.Start(true, true, false), "trial stays off after manual reset");
+    early = {};
+    check(!early.Start(true, true, true) && !early.Start(true, true, false), "F8 precedes automatic start");
+    early = {};
+    check(!early.Start(false, true, false), "trial early opt out");
+    solo.gfxMapFlags = 0;
+    check(!hq_trial::Eligible(solo), "trial refuses stock flags");
+    early = {};
+    check(!early.Start(true, hq_trial::Eligible(solo, false), false) &&
+          early.Start(true, hq_trial::Eligible(solo, true), false), "gfx5 replay: a30 ready, flags 0, byte 1");
+    solo.gfxForceByte = 0;
+    check(!hq_trial::Eligible(solo, true), "a30 ignores unforced vanilla");
+    solo.gfxForceByte = 1;
+    solo.session = 1;
+    check(!hq_trial::Eligible(solo, true), "a30 ignores network session");
+    solo.session = 0;
+    solo.gfxMapFlags = 3;
+    check(!hq_trial::Eligible(solo, true), "a30 rejects unknown flags");
+    solo.gfxMapFlags = 7;
+    solo.session = 1;
+    check(!hq_trial::Eligible(solo), "trial rejects network");
+    memset(img, 0, (size_t)kSize);
     // S is reached through H1_SESSION; S+0x30 POINTS at the membership; S+0x120 points at the
     // members. Membership: local machine 0 = host = peer 0, machine 1 = peer 1 (the client).
     const uint32_t session = 0x100000, machines = 0x101000, members = 0x102000, member0 = 0x102100,
@@ -1840,6 +2236,30 @@ static int TestH1() {
           "MCC session members");
     check(s.memberBytes[0][0x18] == 0x5a && s.memberBytes[1][0x18] == 0xa5, "member objects are dumped");
     check(s.gfxShown == 1 && s.gfxWanted == 1 && !hq_h1::ClassicForced(s), "graphics: Anniversary on screen, not forced");
+    hq_h1::GfxTrace trace = {};
+    gfxLines = 0;
+    trace.Poll(s, CaptureGfx, 0, false);
+    trace.Poll(s, CaptureGfx, 1, false);
+    check(gfxLines == 1 && strstr(gfxLine, "initial"), "gfx baseline only once");
+    trace.Poll(s, CaptureGfx, 10, true);
+    trace.Poll(s, CaptureGfx, 100, true);
+    check(gfxLines == 2 && strstr(gfxLine, "tab=1"), "one marker per press");
+    trace.Poll(s, CaptureGfx, 1509, false);
+    trace.Poll(s, CaptureGfx, 1510, false);
+    check(gfxLines == 3 && strstr(gfxLine, "after=1"), "unchanged mode still reported");
+    auto sample = s;
+    sample.gfxWanted = 0;
+    trace.Poll(sample, CaptureGfx, 1520, false);
+    check(gfxLines == 4 && strstr(gfxLine, "shown=1 want=0"), "pending switch");
+    sample.gfxShown = 0;
+    trace.Poll(sample, CaptureGfx, 1530, false);
+    check(gfxLines == 5 && strstr(gfxLine, "shown=0 want=0"), "applied switch");
+    sample.gfxMapFlags |= 4;
+    trace.Poll(sample, CaptureGfx, 1540, false);
+    check(gfxLines == 6 && strstr(gfxLine, "forced=1"), "force changed without mode change");
+    sample.gfxValid = false;
+    trace.Poll(sample, CaptureGfx, 1550, false);
+    check(gfxLines == 7 && strstr(gfxLine, "unavailable"), "invalid sample is not Classic");
     check(s.detSeq == 700 && s.detFrame == 701 && s.outQueue == 4 && s.evDet == 5, "counters");
     char line[640];
     hq_h1::FormatLine(s, line, sizeof(line));
@@ -1919,7 +2339,7 @@ static int TestH1Net() {
     check(*(int16_t*)(wire + 0x18) == -128, "a negative byte at +0x19 is sign-extended at +0x18");
 
     // the side table
-    Net net;
+    static Net net;
     NetClear(net);
     Ext* e = ExtAt(net.ext, 7);
     e->number = 7;
@@ -1963,6 +2383,51 @@ static int TestH1Net() {
     uint8_t queue[16 * kRecord];
     int32_t plan[kPerGuest], next = 0;
     memset(queue, 0, sizeof(queue));
+    {
+        RetryHistory a = {}, b = {};
+        auto paced = [&](RetryHistory& h, uint32_t ms, int last, int ack) {
+            return PlanSend(10, last, queue, 13, ack, plan, &next, &h, ms, 50);
+        };
+        for (int i = 10; i <= 12; ++i) {
+            a.Sent(i, 100, false);
+            b.Sent(i, 120, false);
+        }
+        check(paced(a,149,12,9)==0 && next==13, "no early retry");
+        check(paced(a,150,12,9)==3 && paced(b,150,12,9)==0, "independent peer clocks");
+        a.Sent(10,150,true);
+        check(paced(a,151,13,9)==1 && plan[0]==13 && next==14, "new input bypasses retry cooldown");
+        check(paced(a,164,12,9)==0 && paced(a,165,12,11)==1 && plan[0]==12, "batch limit and ack");
+        a.Sent(12,0xfffffff0u,false);
+        a.hasBatch=false;
+        check(paced(a,33,12,11)==0 && paced(a,34,12,11)==1, "wraparound retry");
+        a.Sent(12+kPlanMax,34,false);
+        check(paced(a,35,12,11)==1, "ring reuse");
+    }
+    // 30 Hz, cumulative ACKs after 40/120/240 ms. Drop every 11th first
+    // transmission and hold the slow peer's gate closed for 300 ms.
+    for (int lag : {40, 120, 240}) {
+        RetryHistory h = {};
+        int due[600] = {}, cursor = 0, ack = -1, peak = 0;
+        bool valid = true;
+        for (int ms = 0; ms < 22000 && ack < 599; ms += 5) {
+            while (ack < 599 && due[ack+1] && due[ack+1] <= ms) ++ack;
+            const int last = ms >= 20000 ? 599 : ms * 30 / 1000;
+            if (last - ack > peak) peak = last - ack;
+            if (lag == 240 && ms >= 3000 && ms < 3300) continue;
+            int after;
+            const int count = PlanSend(ack+1, last, queue, cursor, ack, plan, &after, &h, ms, 50);
+            for (int j = 0; j < count; ++j) {
+                const int r = plan[j];
+                if (r <= ack || r > last) { valid = false; break; }
+                const bool retry = r < cursor;
+                h.Sent(r, ms, retry);
+                if (!due[r] && (retry || r % 11 != 0)) due[r] = ms + lag;
+            }
+            cursor = after;
+        }
+        printf("retry replay lag=%d ack=%d peak=%d repeats=%u\n", lag, ack, peak, h.repeats);
+        check(valid && ack == 599 && peak < 64, "paced delivery with losses and gate stalls");
+    }
     for (int i = 0; i < 16; ++i) *(int32_t*)(queue + (size_t)i * kRecord + 0x64) = 5 + i;
     auto sent = [&](int number, int32_t t) { *(int32_t*)(queue + (size_t)(number - 5) * kRecord + kRecordSent) = t; };
     check(PlanSend(11, 10, queue, 11, 9, plan, &next) == 0 && next == 11, "empty queue: nothing");
@@ -2622,6 +3087,159 @@ static int TestSync() {
     return fails;
 }
 
+static int TestA30(const wchar_t* halo1) {
+    using namespace hq_files;
+    if (Match(fromA[1], GENERIC_WRITE, OPEN_EXISTING, 0) >= 0 ||
+        Match(fromA[2], GENERIC_READ, CREATE_ALWAYS, 0) >= 0 ||
+        Match(fromA[0], GENERIC_READ, OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE) >= 0 ||
+        Match("halo1\\maps\\beavercreek.map", GENERIC_READ, OPEN_EXISTING, 0) >= 0 ||
+        Match("halo2\\PREBUILD\\paks\\beavercreek.fmeta", GENERIC_READ, OPEN_EXISTING, 0) >= 0 ||
+        Match(L"halo1/prebuild/paks/BEAVERCREEK.IMETA", GENERIC_READ, OPEN_EXISTING, 0) != 0) return 1;
+    HMODULE base = GetModuleHandleW(nullptr);
+    trial.Reset(base);
+    trial.Arm(1,ImagePak,true);
+    if(!trial.objects || trial.selected!=ImagePak) return 1;
+    trial.Arm(1,ImagePak,true);
+    if(trial.selected || trial.objects) return 1;
+    trial.Reset(base);
+    printf("gfx14 F3 selector replay: passed\n");
+    hq_sfx::Peaks levels={};
+    levels.Add(0,0); levels.Add(0.25f,0.5f); levels.Add(0.75f,0.1f);
+    if(levels.samples!=3 || levels.nonzero!=2 || levels.maximum[0]!=0.75f ||
+       levels.maximum[1]!=0.5f || hq_sfx::Mode(VK_F4)!=1 || hq_sfx::Mode(VK_F7)!=4 ||
+       hq_sfx::Mode(VK_F8) || SfxAt(107400423) || !SfxAt(136182136) ||
+       !SfxAt(136851880) || !SfxAt(141425356) || !SfxAt(139736740)) return 1;
+    printf("gfx14 SFX offsets and peaks: passed\n");
+    uintptr_t meta = (uintptr_t)base + 0xccb5d;
+    if (Begin(0, meta, 1)) return 1;
+    trial.Arm(1);
+    if (Begin(0, meta + 1, 2) || Begin(0, meta, 90001)) return 1;
+    trial.Arm(90002);
+    trial.Arm(90003);
+    if (Begin(0, meta, 90004)) return 1;
+    if (!halo1) return 0;
+    wchar_t cwd[MAX_PATH], root[MAX_PATH];
+    if (!GetCurrentDirectoryW(MAX_PATH, cwd) || !GetFullPathNameW(halo1, MAX_PATH, root, nullptr)) return 1;
+    for (int j = 0; j < 2; ++j) {
+        wchar_t* slash = wcsrchr(root, L'\\');
+        if (!slash) return 1;
+        *slash = 0;
+    }
+    if (!SetCurrentDirectoryW(root)) return 1;
+    bool ok = true;
+    for (unsigned choice : {Meta, Pak, All, ImagePak}) {
+      trial.Reset(base);
+      trial.Arm(GetTickCount64(), choice == All ? Pak : All);
+      trial.Arm(GetTickCount64(), choice, choice == ImagePak);
+      bool extra = false;
+      trial.Ready(&extra);
+      if (extra != (choice == ImagePak)) ok = false;
+      if (trial.Ready()) ok = false;
+      unsigned expected = 0;
+      for (int i = 0; i < 3; ++i) {
+        wchar_t wide[128];
+        MultiByteToWideChar(CP_ACP, 0, fromA[i], -1, wide, 128);
+        const bool redirect = choice == All || (choice == Meta ? i < 2 : choice == ImagePak ? i != 1 : i == 2);
+        if (redirect) expected |= 1u << i;
+        if (i == 2) {
+            // gfx5.1 also opened a30.s3dpak directly before the Beaver Creek request.
+            HANDLE native = Dispatch<char, decltype(fileA), &fileA>(Target("", i), GENERIC_READ,
+                FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr, (void*)((uintptr_t)base + 0xcd03d));
+            if (native == INVALID_HANDLE_VALUE || strstr(gfxLine, "CreateFile-redirect") ||
+                trial.Ready() != (choice == Meta)) ok = false;
+            if (native != INVALID_HANDLE_VALUE) CloseHandle(native);
+        }
+        HANDLE f = i == 2 ?
+            Dispatch<char, decltype(fileA), &fileA>(fromA[i], GENERIC_READ, FILE_SHARE_READ, nullptr,
+                OPEN_EXISTING, 0, nullptr, (void*)((uintptr_t)base + 0xcd03d)) :
+            Dispatch<wchar_t, decltype(fileW), &fileW>(wide, GENERIC_READ, FILE_SHARE_READ, nullptr,
+                OPEN_EXISTING, 0, nullptr, (void*)meta);
+        wchar_t finalPath[1024] = {};
+        DWORD n = GetFinalPathNameByHandleW(f, finalPath, 1024, FILE_NAME_NORMALIZED);
+        const wchar_t* name = wcsrchr(redirect ? toW[i] : wide, L'\\');
+        if (!n || n >= 1024 || n < wcslen(name) || _wcsicmp(finalPath + n - wcslen(name), name) ||
+            (strstr(gfxLine, "CreateFile-redirect") != nullptr) != redirect ||
+            trial.Ready() != (expected == choice)) ok = false;
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        printf("a30 variant %c: %ws\n", Variant(choice), finalPath);
+      }
+      trial.Arm(GetTickCount64(), choice);
+      if (!trial.Ready() || Begin(0, meta, GetTickCount64()) ||
+          Begin(2, (uintptr_t)base + 0xcd03d, GetTickCount64())) ok = false;
+    }
+    HANDLE map = CreateFileW(L"halo1\\maps\\a30.map", GENERIC_READ, FILE_SHARE_READ, nullptr,
+                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (map == INVALID_HANDLE_VALUE || !strstr(gfxLine, "halo1 map handle: bytes=") ||
+        !strstr(gfxLine, "a30.map")) ok = false;
+    if (map != INVALID_HANDLE_VALUE) {
+        WatchBank(L"sounds_music.fsb", map);
+        DWORD got = 0;
+        char data[4];
+        if (!ReadFile(map, data, 4, &got, nullptr) || got != 4 ||
+            !strstr(gfxLine, "fsb read offset=0 request=4 status=0 bank=music")) ok = false;
+        CloseHandle(map);
+        if (bankCount) ok = false;
+        map=CreateFileW(L"halo1\\maps\\a30.map",GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+        WatchBank("SOUNDS_STREAM.FSB",map);
+        if (!ReadFile(map,data,4,&got,nullptr) || !strstr(gfxLine,"bank=stream")) ok=false;
+        CloseHandle(map);
+        if(bankCount || MapMask(165816199,2)!=0x201 || MapMask(165816200,207781)!=63 ||
+           MapMask(166023981,10) || MapMask(UINT64_MAX,4) || MapMask(107400422,34740)!=0x3c00 ||
+           MapMask(141425356,16560)!=0x4000 || strcmp(Overlap(StreamBank,3311263,2),"a30_insertion_music") ||
+           strcmp(Overlap(MusicBank,721722720,1),"a30_insertion_music_5.1mix") ||
+           strcmp(Overlap(StreamBank,4453984,4),"-") || strcmp(Overlap(MusicBank,3311264,4),"-")) ok=false;
+    }
+    printf("%s\n", gfxLine);
+    trial.Reset(nullptr);
+    if (!SetCurrentDirectoryW(cwd) || trial.Ready() || !ok) return 1;
+    printf("a30 opt-in and package tests: passed\n");
+    return 0;
+}
+
+static int TestFileTrace(const wchar_t* halo1) {
+    if (!hq_files::Asset(L"a30.S3DPAK") || !hq_files::Asset(L"halo2/01a_tutorial.pck") ||
+        hq_files::Asset(L"save.map.bak") || hq_files::Asset(L"haloquad.log")) return 1;
+    if (!hq_files::Install(GetModuleHandleW(nullptr), "selftest", CaptureGfx)) return 1;
+    gfxLines = 0;
+    HANDLE f = CreateFileW(L"hq_missing_test_4684.imeta", GENERIC_READ, FILE_SHARE_READ,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD err = GetLastError();
+    if (f != INVALID_HANDLE_VALUE) { CloseHandle(f); return 1; }
+    printf("trace negative: %s\n", gfxLine);
+    if (err != ERROR_FILE_NOT_FOUND || gfxLines != 1 || !strstr(gfxLine, "ok=0 err=2")) return 1;
+    if (GetFileAttributesA("hq_missing_test_4684.fmeta") != INVALID_FILE_ATTRIBUTES ||
+        gfxLines != 2 || !strstr(gfxLine, "api=attributes")) return 1;
+#ifdef _DLL
+    FILE* absent = nullptr;
+    if (_wfopen_s(&absent, L"hq_missing_test_4684.ipak", L"rb") == 0 ||
+        gfxLines != 3 || !strstr(gfxLine, "api=fopen_s ok=0")) return 1;
+    if (fopen("hq_missing_test_4684.pck", "rb") ||
+        gfxLines != 4 || !strstr(gfxLine, "api=fopen ok=0")) return 1;
+    printf("dynamic CRT file trace: passed\n");
+#endif
+    if (halo1) {
+        wchar_t file[MAX_PATH];
+        if (wcslen(halo1) + 32 >= MAX_PATH) return 1;
+        wcscpy_s(file, halo1);
+        wchar_t* slash = wcsrchr(file, L'\\');
+        if (slash) {
+            slash[1] = 0;
+            wcscat_s(file, L"prebuild\\paks\\a30.s3dpak");
+            if (GetFileAttributesW(file) != INVALID_FILE_ATTRIBUTES) {
+                gfxLines = 0;
+                f = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (f == INVALID_HANDLE_VALUE) return 1;
+                CloseHandle(f);
+                printf("trace positive: %s\n", gfxLine);
+                if (gfxLines != 1 || !strstr(gfxLine, "ok=1 err=0")) return 1;
+            }
+        }
+    }
+    printf("gfx trace self-test: passed\n");
+    return TestA30(halo1);
+}
+
 int wmain(int argc, wchar_t** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);             // what printed before a crash must be visible
     if (argc < 2) {
@@ -2629,15 +3247,62 @@ int wmain(int argc, wchar_t** argv) {
         return 2;
     }
     int hookFails = TestHooks();
+    H1Starts wave = {};
+    if (wave.pick(1,0,0,7) != 7 || wave.pick(1,0,1,3) != 3 ||
+        wave.pick(1,0,2,-1) != 7 || wave.pick(1,0,3,-1) != 3 ||
+        wave.pick(1,1,0,-1) != -1 || wave.pick(1,2,0,5) != 5 ||
+        wave.pick(1,2,1,-1) != 5 || wave.pick(1,2,2,6) != 6 ||
+        wave.pick(2,2,3,-1) != -1 || H1SkipPill(0,2) || H1SkipPill(1,0) ||
+        H1SkipPill(1,1) || !H1SkipPill(1,2)) {
+        printf("FAIL CE start selection / player collision filter\n");
+        ++hookFails;
+    }
     hookFails += TestVtLog();
     hookFails += TestSync();
-    hookFails += TestH1();
+    hookFails += TestH1(argc > 5 ? argv[5] : nullptr, argc > 6 ? argv[6] : nullptr);
     hookFails += TestH1Net();
     if (argc > 2) hookFails += CheckOffsets(argv[2]);
     if (argc > 3) hookFails += CheckMcc(argv[3]);
     if (argc > 4) hookFails += CheckH1(argv[4]);
     if (argc > 4) hookFails += TestH1Glue(argv[4]);
+    hookFails += TestFileTrace(argc > 4 ? argv[4] : nullptr);
 
+    if(argc>7) {
+        struct Probe {const wchar_t* bank; LONG pos; const char* match;};
+        Probe probes[]={{L"sounds_music.fsb",191732800,"overlap=strnglp2 "},
+                        {L"sounds_stream.fsb",3311264,"overlap=a30_insertion_music "},
+                        {L"sounds_music.fsb",721722720,"overlap=a30_insertion_music_5.1mix "},
+                        {L"sounds_stream.fsb",112955776,"overlap=a30_insertion_foley "}};
+        for(auto& q:probes) {
+            wchar_t path[MAX_PATH];
+            swprintf_s(path,L"%ls\\%ls",argv[7],q.bank);
+            auto f=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+            if(f==INVALID_HANDLE_VALUE || SetFilePointer(f,q.pos,nullptr,FILE_BEGIN)==INVALID_SET_FILE_POINTER) return 1;
+            for(int i=0;i<2;++i){
+                DWORD got=0; char sample[4];
+                if(!ReadFile(f,sample,4,&got,nullptr) || got!=4 || !strstr(gfxLine,q.match)) return 1;
+                printf("%s\n",gfxLine);
+            }
+            CloseHandle(f);
+            if(!strstr(gfxLine,"reads=2 overlaps=2") || hq_files::bankCount) return 1;
+        }
+        struct Extra { const wchar_t* path; LONG pos; const char* match; };
+        wchar_t cine[MAX_PATH];
+        swprintf_s(cine,L"%ls\\..\\..\\prebuild\\sounds\\pc\\cinematic.fsb",argv[7]);
+        Extra cases[]={{cine,84084288,"overlap=a30_1_intro_foley.wav "},
+            {argv[6],165816200,"music=01 "},{argv[6],166015184,"music=20 "},
+            {argv[6],165691627,"foley=1 "},{argv[6],107400422,"rifle=1 "},{argv[6],141425356,"pistol=1"}};
+        for(auto& q:cases){
+            auto f=CreateFileW(q.path,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+            if(f==INVALID_HANDLE_VALUE || SetFilePointer(f,q.pos,nullptr,FILE_BEGIN)==INVALID_SET_FILE_POINTER) return 1;
+            DWORD got=0; char sample[4];
+            if(!ReadFile(f,sample,4,&got,nullptr) || got!=4 || !strstr(gfxLine,q.match)) return 1;
+            printf("%s\n",gfxLine);
+            CloseHandle(f);
+            if(hq_files::bankCount) return 1;
+        }
+        printf("gfx14 bank probes: passed\n");
+    }
     HMODULE mod = LoadLibraryW(argv[1]);
     if (!mod) {
         printf("LoadLibrary failed: %lu\n", GetLastError());

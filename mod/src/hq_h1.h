@@ -39,6 +39,7 @@ struct State {
     int32_t mccMembers;            // count at S+0x128
     uint64_t memberObject[kMembers];
     uint8_t memberBytes[kMembers][kMemberBytes];   // start of each member object, to find "clientID"
+    bool gfxValid;
     int32_t gfxShown, gfxWanted, gfxMapValue, gfxMapFlags, gfxForceByte;
     uint64_t gfxObject;
 };
@@ -96,12 +97,13 @@ static inline bool Read(ReadFn rd, uint64_t base, State& s) {
     Load(rd, base + H1_MCC_IFACE, s.mccIface);
 
     // graphics mode
-    Load(rd, base + H1_GFX_SHOWN, s.gfxShown);
-    Load(rd, base + H1_GFX_WANTED, s.gfxWanted);
-    Load(rd, base + H1_GFX_MAP_VALUE, s.gfxMapValue);
-    Load(rd, base + H1_GFX_MAP_FLAGS, s.gfxMapFlags);
-    if (Load(rd, base + H1_GFX_FORCE_BYTE, forceByte)) s.gfxForceByte = forceByte;
-    Load(rd, base + H1_GFX_OBJECT, s.gfxObject);
+    s.gfxValid = Load(rd, base + H1_GFX_SHOWN, s.gfxShown) &&
+        Load(rd, base + H1_GFX_WANTED, s.gfxWanted) &&
+        Load(rd, base + H1_GFX_MAP_VALUE, s.gfxMapValue) &&
+        Load(rd, base + H1_GFX_MAP_FLAGS, s.gfxMapFlags) &&
+        Load(rd, base + H1_GFX_FORCE_BYTE, forceByte) &&
+        Load(rd, base + H1_GFX_OBJECT, s.gfxObject);
+    if (s.gfxValid) s.gfxForceByte = forceByte;
 
     // the engine session S, its members and its membership (M is reached through the pointer at S+0x30)
     if (Load(rd, base + H1_SESSION, s.session) && s.session) {
@@ -182,17 +184,57 @@ static inline bool ClassicForced(const State& s) {
     return s.gfxObject != 0 || s.gfxForceByte != 0 || s.gfxMapValue == 0x261 || ((s.gfxMapFlags >> 2) & 1) != 0;
 }
 
+// Worker-owned. The Tab marker is local physical input, not a script acknowledgement.
+struct GfxTrace {
+    bool seen, held;
+    uint64_t follow;
+    int32_t shown, wanted, value, flags, force;
+    uint64_t object, session;
+
+    void Poll(const State& s, LogFn log, uint64_t ms, bool tab) {
+        const bool press = tab && !held;
+        held = tab;
+        if (!s.gfxValid) {
+            if (seen || press) log("halo1 gfx: unavailable tab=%d", (int)press);
+            seen = false;
+            return;
+        }
+        const bool initial = !seen || session != s.session;
+        if (initial) follow = 0;
+        const bool change = !initial && (shown != s.gfxShown || wanted != s.gfxWanted ||
+            value != s.gfxMapValue || flags != s.gfxMapFlags || force != s.gfxForceByte ||
+            object != s.gfxObject);
+        const bool after = follow && ms >= follow;
+        if (!initial && !change && !press && !after) return;
+        if (after) follow = 0;
+        if (press) follow = ms + 1500;
+        seen = true;
+        session = s.session;
+        shown = s.gfxShown;
+        wanted = s.gfxWanted;
+        value = s.gfxMapValue;
+        flags = s.gfxMapFlags;
+        force = s.gfxForceByte;
+        object = s.gfxObject;
+        log("halo1 gfx: %s tab=%d after=%d role=%s players=%d machines=%d tick=%d game=%d"
+            " shown=%d want=%d forced=%d obj=%llx byte=%d value=0x%x flags=0x%x",
+            initial ? "initial" : change ? "change" : "sample", (int)press, (int)after,
+            Role(s), s.playerCount, s.machineCount, s.tick, s.gameState, shown, wanted,
+            (int)ClassicForced(s), (unsigned long long)object, force, (unsigned)value, (unsigned)flags);
+    }
+};
+
 // One compact line; goes into the log once a second.
 static inline void FormatLine(const State& s, char* out, size_t cch) {
     _snprintf_s(out, cch, _TRUNCATE,
         "halo1 coop: role %s, players %d, state %d, started %d, raw %d/%d | det seq %d frame %d, raw seq %d"
         " | in %d out %d store %d buffered %d | skins %d/%d, rec %d | tick %d game %d input %x users %d/%d/%d/%d"
-        " split %d | gfx shown %d want %d classic forced %d (obj %llx byte %d value %d flags %x)",
+        " split %d | gfx shown %d want %d classic forced %d (obj %llx byte %d value %d flags %x valid %d)",
         Role(s), s.playerCount, s.netState, s.started, s.rawA, s.rawB, s.detSeq, s.detFrame, s.rawSeq,
         s.inQueue, s.outQueue, s.store, s.buffered, s.skinsHave, s.skinsSend, s.recCounter, s.tick,
         s.gameState, s.inputFlags, s.userState[0], s.userState[1], s.userState[2], s.userState[3],
         s.splitScreen, s.gfxShown, s.gfxWanted, ClassicForced(s) ? 1 : 0, (unsigned long long)s.gfxObject,
-        s.gfxForceByte, s.gfxMapValue, (unsigned)s.gfxMapFlags);
+        s.gfxForceByte, s.gfxMapValue, (unsigned)s.gfxMapFlags, (int)s.gfxValid);
 }
 
 // The session block: whenever the layout changes, at most once a second.
@@ -225,11 +267,13 @@ static inline void LogLayout(const State& s, LogFn log) {
 }
 
 // Called from the worker thread while halo1.dll is loaded.
-static inline void Dump(ReadFn rd, LogFn log, uint64_t base, uint64_t nowMs) {
+static inline bool Dump(ReadFn rd, LogFn log, uint64_t base, uint64_t nowMs, GfxTrace& gfx, bool tab, State* out = nullptr) {
     static bool seen = false;
     static uint64_t lastLayout = 0, nextLine = 0, nextBlock = 0;
-    State s;
-    if (!Read(rd, base, s)) return;
+    State local;
+    State& s = out ? *out : local;
+    if (!Read(rd, base, s)) return false;
+    gfx.Poll(s, log, nowMs, tab);
     const uint64_t layout = Layout(s);
     if (!seen || (layout != lastLayout && nowMs >= nextBlock)) {
         seen = true;
@@ -243,6 +287,7 @@ static inline void Dump(ReadFn rd, LogFn log, uint64_t base, uint64_t nowMs) {
         log("%s", line);
         nextLine = nowMs + 1000;
     }
+    return true;
 }
 
 }   // namespace hq_h1

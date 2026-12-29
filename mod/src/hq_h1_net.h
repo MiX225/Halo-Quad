@@ -31,7 +31,7 @@ enum {
     kRawSize = 0x58,     // bytes of one RAW input (see Raw): the storage the engine allocates, and
                          //   what its dispatcher copies (v0.14-h1.4 read 0x5C: four bytes past it)
     kSkins = 0xF,        // bytes of one player's appearance (MSG_SKINS_DATA)
-    kExtSlots = 256,     // side table entries: actions 2 and 3 of a record, by record number
+    kExtSlots = 4096,     // side table entries: actions 2 and 3 of a record, by record number
     kPerGuest = 3,       // records the host may send one guest in one pass (as the stock resender)
     kPlanMax = 512,      // records one pass may look at (the flow limit keeps the queue near 64)
 };
@@ -54,10 +54,10 @@ static inline int ExtSlot(int32_t number) { return (int)(((uint32_t)number) & (k
 
 // Actions 2 and 3 of one data record. The stock record and event stay 0x6C bytes; the encode and
 // decode hooks put them after the stock fields: 2 bits saying which of players 2 and 3 are in the
-// record (mask bits 2 and 3), then those actions.
+// record (mask bits 2 and 3), then those actions and the host's player collision switch.
 struct Ext {
     int32_t number;
-    uint8_t valid, mask;
+    uint8_t valid, mask, passPlayers;
     uint8_t a2[kAction], a3[kAction];
 };
 
@@ -86,7 +86,20 @@ static inline void SlotFrom(uint8_t* slot, const uint8_t* src) {
     memcpy(slot + 0x20, src + 0x20, 0x10);
 }
 
+// Host-local only. Record tags prevent a reused slot from inheriting a deadline.
+struct RetryHistory {
+    struct Stamp { int32_t number; uint32_t ms; bool valid; } stamps[kPlanMax];
+    uint32_t lastBatch, repeats;
+    bool hasBatch;
+    void Sent(int32_t number, uint32_t now, bool repeat) {
+        stamps[(uint32_t)number % kPlanMax] = {number, now, true};
+        if (repeat) { ++repeats; lastBatch = now; hasBatch = true; }
+    }
+};
+
 struct Net {
+    RetryHistory retries[kPlayers];
+    uint32_t passPlayers, skippedPills;
     int active, role;                 // role: 0 = host, otherwise the local peer (= player) index
     uint8_t guests;                   // bit p: peer p is a guest of this host
     uint8_t have[kPlayers];           // a RAW input was received from guest p
@@ -148,7 +161,8 @@ static inline void Unify(const Net& n, Unified& u) {
 // holds the numbers first..last; `next` is where this guest is, `ack` what it has confirmed
 // (records up to it are not sent again). `nextOut` is where it is afterwards.
 static inline int PlanSend(int32_t first, int32_t last, const uint8_t* records, int32_t next, int32_t ack,
-                           int32_t out[kPerGuest], int32_t* nextOut) {
+                           int32_t out[kPerGuest], int32_t* nextOut,
+                           const RetryHistory* history = nullptr, uint32_t now = 0, uint32_t delay = 0) {
     *nextOut = next;
     if (last < first || !records) return 0;
     if (last - first >= kPlanMax) last = first + kPlanMax - 1;
@@ -164,13 +178,25 @@ static inline int PlanSend(int32_t first, int32_t last, const uint8_t* records, 
         chosen[next - first] = 1;
     }
     *nextOut = next;
+    // At most one batch of repeats per 15 ms per peer. Fresh records always pass.
+    if (history && history->hasBatch && now - history->lastBatch < 15u) return n;
     for (; n < kPerGuest; ++n) {
         int best = -1;
+        uint32_t oldest = 0;
         int32_t bestSent = 0;
         for (int i = 0; i < span; ++i) {
             if (chosen[i]) continue;
             const int32_t number = first + i;
             if (number >= sentUpTo || number <= ack) continue;    // never sent to it / acknowledged
+            if (history) {
+                const auto& s = history->stamps[(uint32_t)number % kPlanMax];
+                const uint32_t age = s.valid && s.number == number ? now - s.ms : UINT32_MAX;
+                if (age >= delay && (best < 0 || age > oldest)) {
+                    oldest = age;
+                    best = i;
+                }
+                continue;
+            }
             const int32_t sent = *(const int32_t*)(records + (size_t)i * kRecord + kRecordSent);
             if (best < 0 || sent < bestSent) {                   // scanning upwards, ties keep the lower number
                 best = i;

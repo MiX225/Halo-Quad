@@ -13,7 +13,7 @@
 //         is the smallest; the record queue is pruned by that
 //         record build: the blob's slots 1..3 get the guests' actions, and actions 2 and 3 go
 //         into the side table under the record's number
-//         encode: after the stock fields, 2 bits (players 2 and 3 present) and their actions
+//         encode: after the stock fields, 2 presence bits, extra actions, then the host collision bit
 //         resender: replaced - every guest gets up to three records from the one it has not been
 //         sent yet, then the ones sent longest ago
 //         engine send: the skins go to every other peer (stock: to the one client)
@@ -118,6 +118,13 @@ struct H1Net {
     int lastEvent;              // the last MCC event code (-1 = none)
     uint32_t lastEventMs;       // GetTickCount of the last event line
     uint32_t eventSeen[8];      // engine thread only: a bit per MCC event code that was logged
+    int (*streamPoll)(uint8_t*, void*);
+    volatile LONG loadActive, loadLogged;
+    uint64_t loadSession;
+    uint32_t loadStart, loadMerged;
+    bool transition;
+    uint32_t stalledSince, lastReport;
+    int32_t stalledRec;
     uint64_t startedSession;    // the session whose game start was logged
 };
 static H1Net g_h1n;
@@ -126,13 +133,35 @@ static inline uint8_t* H1nAt(uint32_t rva) { return g_h1n.base + rva; }
 static inline int32_t H1nI32(uint32_t rva) { return *(int32_t*)(g_h1n.base + rva); }
 static inline uint64_t H1nU64(uint32_t rva) { return *(uint64_t*)(g_h1n.base + rva); }
 
+#include "hq_h1_physics.h"
+
 // The resender's steps, for the log when it faults
 static const char* const kH1nStages[] = {
     "", "reading the record queue", "creating the record storage", "asking the gate", "copying a record",
     "sending a record", "flushing", "freeing the record storage",
 };
 
+static void H1LoadEnd(const char* why) {
+    if (InterlockedExchange(&g_h1n.loadActive, 0))
+        Log("halo1 load: %s after %u ms, stock timeout restored", why,
+            (unsigned)((uint32_t)GetTickCount() - g_h1n.loadStart));
+}
+static void H1LoadBegin(uint64_t session) {
+    const int count = H1nI32(H1_PLAYER_COUNT) & 0xffff;
+    const int role = H1nI32(H1_IS_CLIENT);
+    if (!session || count < 2 || count > 4 || role < 0 || role >= count) return;
+    if (g_h1n.loadSession == session && g_h1n.loadActive) return;
+    InterlockedExchange(&g_h1n.loadActive, 0);
+    g_h1n.loadSession = session;
+    g_h1n.loadStart = GetTickCount();
+    g_h1n.loadMerged = g_h1n.net.stMerged;
+    g_h1n.loadLogged = 0;
+    InterlockedExchange(&g_h1n.loadActive, 1);
+    Log("halo1 load: waiting up to 60000 ms, role %d players %d", role, count);
+}
 static void H1nStop(const char* why) {
+    g_h1n.transition = false;
+    if (g_h1n.loadSession == g_h1n.session) H1LoadEnd(why);
     const hq_h1::Net& n = g_h1n.net;
     Log("halo1 net4: off (%s); raw inputs %u/%u/%u, records sent %u/%u/%u, extended %u, decoded %u,"
         " merged %u, pruned %u, skins %u",
@@ -309,6 +338,10 @@ static void H1nSessionFix(void* p) {
         g_h1n.stage = 0;
         __try {
             const uint64_t S = H1nU64(H1_SESSION);
+            g_h1n.transition = S && S == g_h1n.startedSession && g_h1n.net.active &&
+                g_h1n.session == S && g_h1n.net.role > 0 && g_h1n.net.stMerged > 0;
+            g_h1n.stalledSince = g_h1n.lastReport = 0;
+            if (g_h1n.transition) H1LoadEnd("next level");
             if (S && S != g_h1n.startedSession) {
                 g_h1n.startedSession = S;
                 Log("halo1 launch: the game starts: stock role %d, players %d, players the session knows %d, own"
@@ -320,6 +353,7 @@ static void H1nSessionFix(void* p) {
             H1nFixStart();
             // The first records can arrive well before a slow guest's first tick.
             if (S && g_h1n.threshold >= 3 && H1nI32(H1_IS_CLIENT) > 0) H1nRefresh();
+            H1LoadBegin(S);
         } __except (H1nFilter(GetExceptionInformation())) {
             H1nFail("session start");
         }
@@ -875,6 +909,8 @@ static int64_t H1nDispatchBody(void* sink, int64_t sender, int32_t ev, int64_t p
     ++n.stRaw[from];
     hq_h1::Unified u;
     hq_h1::Unify(n, u);
+    if (u.started && g_h1n.loadActive && u.guests + 1 == (H1nI32(H1_PLAYER_COUNT) & 0xffff))
+        H1LoadEnd("all guests started");
     uint8_t* s = (uint8_t*)sink;
     if (from != 1) {
         // the stock code keeps the state of "the remote" (peer 1) only: give it the combined
@@ -935,6 +971,7 @@ static void H1nBuild(uint8_t* slots) {
         hq_h1::Ext* e = hq_h1::ExtAt(n.ext, number);
         e->number = number;
         e->mask = (uint8_t)(bits & 0xC);
+        e->passPlayers = (uint8_t)g_optH1Pass;
         if ((number & 127) == 0)
             Log("halo1 actions: host record %d mask %x extra %x", number, bits, (unsigned)e->mask);
         hq_h1::Compact(e->a2, slots + 2 * hq_h1::kAction, 2);
@@ -942,6 +979,11 @@ static void H1nBuild(uint8_t* slots) {
         e->valid = 1;
         g_h1n.build(slots);
         if (H1nI32(H1_DET_FRAME) == number) e->valid = 0;   // nothing was built (no guest joined)
+        else {
+            if (n.passPlayers != e->passPlayers)
+                Log("halo1 collision: host record %d passPlayers=%u", number, (unsigned)e->passPlayers);
+            n.passPlayers = e->passPlayers;
+        }
     } __except (H1nFilter(GetExceptionInformation())) {
         H1nFail("record build");
     }
@@ -960,6 +1002,7 @@ static void H1nEncode(void* type, void** storage, void* bits) {
         g_h1n.bitsWrite(bits, present, 2);
         if (present & 1) g_h1n.actionEnc((void*)e->a2, bits, NULL);
         if (present & 2) g_h1n.actionEnc((void*)e->a3, bits, NULL);
+        g_h1n.bitsWrite(bits, e ? e->passPlayers : g_optH1Pass, 1);
         ++n.stEnc;
     } __except (H1nFilter(GetExceptionInformation())) {
         H1nFail("record encode");
@@ -985,6 +1028,9 @@ static void H1nDecode(void* type, void* bits, void** storage) {
         g_h1n.bitsRead(bits, &present, 2);
         if (present & 1) g_h1n.actionDec(e->a2, bits);
         if (present & 2) g_h1n.actionDec(e->a3, bits);
+        uint32_t pass = 0;
+        g_h1n.bitsRead(bits, &pass, 1);
+        e->passPlayers = (uint8_t)(pass & 1);
         e->mask = (uint8_t)(present << 2);
         e->valid = 1;
         ++n.stDec;
@@ -1029,8 +1075,17 @@ static void H1nPostMerge(uint8_t* blob, uint32_t* mask) {
         uint8_t* slots = blob + 0xC;
         if (e->mask & 4) hq_h1::SlotFrom(slots + 2 * hq_h1::kAction, e->a2);
         if (e->mask & 8) hq_h1::SlotFrom(slots + 3 * hq_h1::kAction, e->a3);
+        // Apply in simulation order, never on packet arrival.
+        if (!n.stMerged || n.passPlayers != e->passPlayers)
+            Log("halo1 collision: guest record %d passPlayers=%u", g_h1n.lastPopped, (unsigned)e->passPlayers);
+        n.passPlayers = e->passPlayers;
         *mask |= e->mask;
         ++n.stMerged;
+        // The first merge can be followed by a long stall at tick 1.
+        if (g_h1n.loadActive && n.stMerged - g_h1n.loadMerged >= 2) {
+            g_h1n.transition = false;
+            H1LoadEnd("simulation advancing");
+        }
         if ((g_h1n.lastPopped & 127) == 0)
             Log("halo1 actions: guest record %d mask %x extra %x", g_h1n.lastPopped, *mask, (unsigned)e->mask);
     } __except (H1nFilter(GetExceptionInformation())) {
@@ -1070,6 +1125,44 @@ static void H1nSkins() {
     }
 }
 
+// Only on the engine thread, after the stock client has inspected control records.
+// Never advance the journal, pop an action or manufacture a missing player block.
+static void H1TransitionPoll(uint32_t now) {
+    auto& h = g_h1n;
+    if (!h.transition || !h.net.active || h.net.role <= 0 ||
+        !h.loadActive || h.loadSession != H1nU64(H1_SESSION) ||
+        now - h.loadStart >= 60000) return;
+    const int rec = H1nI32(H1_REC_COUNTER), count = H1nI32(H1_IN_QUEUE_COUNT);
+    const auto head = (const uint8_t*)H1nU64(H1_IN_QUEUE);
+    const auto times = (const uint8_t*)H1nU64(H1_TICK_TIMES);
+    const int buffered=H1nI32(H1_BUFFERED);
+    const bool running=times && *times && *H1nAt(H1_START_FLAG);
+    if (!head || count <= 0 || !times || *(const int*)(times+12) != 0) {
+        h.stalledSince = 0;
+        return;
+    }
+    const int marker = *(const int*)(head+0x60), number = *(const int*)(head+0x64);
+    const int debt = H1nI32(H1_FRAME_DEBT);
+    const bool ready = !marker && rec >= 0 && (uint32_t)number == (uint32_t)rec + 1u && hq_h1::ExtFind(h.net.ext, number);
+    if (!running || buffered || !ready || !h.stalledSince || rec != h.stalledRec) {
+        h.stalledSince = now;
+        h.stalledRec = rec;
+    }
+    const uint32_t wait = now - h.stalledSince;
+    if (!h.lastReport || now - h.lastReport >= 1000) {
+        Log("halo1 transition: rec=%d queue=%d head=%d marker=%d ready=%d debt=%d wait=%u running=%d buffered=%d",
+            rec,count,number,marker,(int)ready,debt,wait,(int)running,buffered);
+        h.lastReport = now;
+    }
+    if (!g_optH1Resume || !ready || !running || buffered || wait < 1500 || count < 30 ||
+        count >= hq_h1::kExtSlots || debt <= 0) return;
+    // The glue normally clears this carry only when the session disappears.
+    // Let the next stock tick recompute the available frame count.
+    *(int*)H1nAt(H1_FRAME_DEBT) = 0;
+    h.stalledSince = now;
+    Log("halo1 transition: cleared stale frame debt %d at rec %d", debt,rec);
+}
+
 static int64_t H1nTick() {
     if (!g_h1n.installed || !g_optH1Net) return g_h1n.tick();
     g_h1n.stage = 0;
@@ -1080,7 +1173,15 @@ static int64_t H1nTick() {
     } __except (H1nFilter(GetExceptionInformation())) {
         H1nFail("coop tick");
     }
-    return g_h1n.tick();
+    const auto result = g_h1n.tick();
+    if (g_h1n.transition) {
+        __try { H1TransitionPoll(GetTickCount()); }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            g_h1n.transition = false;
+            Log("halo1 transition: probe unavailable");
+        }
+    }
+    return result;
 }
 
 // ---- what the resender's gate (FUN_1801d15b0) looks at for a peer: M+0x58[peer] is its record,
@@ -1094,6 +1195,7 @@ struct H1nLink {
     int window;                // packets sent and not confirmed; 0x20 closes the gate
     int32_t stream;            // -1 = none
     uint8_t flags;
+    const uint8_t* streamBase;
     uint16_t lastTx, lastRx;   // low word of GetTickCount: the last packet sent / received
 };
 static const char* const kH1nLinkSteps[] = {
@@ -1128,6 +1230,7 @@ static int H1nLinkBody(int32_t peer, H1nLink* out) {
         const int32_t count = *(const int32_t*)(T + 0x40);
         if (streams && out->stream < count) {
             const uint8_t* const s = streams + (size_t)out->stream * 0xD0;
+            out->streamBase = s;
             out->flags = *s;
             out->lastTx = *(const uint16_t*)(s + H1S_LAST_TX);
             out->lastRx = *(const uint16_t*)(s + H1S_LAST_RX);
@@ -1147,6 +1250,8 @@ static int H1nLinkRead(int32_t peer, H1nLink* out) {
         return 0;
     }
 }
+
+#include "hq_h1_load.h"
 
 // The peer the log line looks at the link of: the host's first guest; on a guest the host, peer 0 -
 // the index the stock RAW sender (FUN_180056420) means with "1 minus the peer of the local record"
@@ -1187,7 +1292,12 @@ static uint8_t H1nResendBody() {
         const int32_t p = g_h1n.peers[i];
         const int32_t ack = n.have[p] ? ((const hq_h1::Raw*)n.raw[p])->ack : -1;
         int32_t plan[hq_h1::kPerGuest], next = n.nextSend[p];
-        const int k = hq_h1::PlanSend(first, last, records, next, ack, plan, &next);
+        const int32_t before = next;
+        const uint32_t now = GetTickCount();
+        auto& history = n.retries[p];
+        const bool paced = g_h1RetryMs && g_h1n.peerCount >= 2;
+        const int k = hq_h1::PlanSend(first, last, records, next, ack, plan, &next,
+                                      paced ? &history : nullptr, now, g_h1RetryMs);
         if (k <= 0) {
             n.nextSend[p] = next;
             continue;
@@ -1219,6 +1329,7 @@ static uint8_t H1nResendBody() {
             H1nSendStorage(H1N_TYPE_REC, storage, 1u << p, H1nI32(H1_EV_DET));
             // as the stock resender: the record's time of last send, so the oldest go first
             *(int32_t*)(records + (size_t)index * hq_h1::kRecord + hq_h1::kRecordSent) = ++n.clock;
+            history.Sent(plan[j], now, plan[j] < before);
             ++n.stSent[p];
             ++sent;
         }
@@ -1350,6 +1461,9 @@ static void H1InstallNet(uint8_t* base) {
         const H1nHook& h = kH1nHooks[i];
         ok = HqHookInstall(base + h.rva, h.n, h.bytes, hooks[i], h.repl ? NULL : origs[i], h.what) && ok;
     }
+    if (ok) ok = H1InstallPhysics(base);
+    if (ok) ok = HqHookInstall(base + H1_STREAM_POLL, 5, kH1Sigs[3].bytes, (void*)H1LoadPoll,
+                               (void**)&g_h1n.streamPoll, "CE loading timeout");
     g_h1n.installed = ok;
     if (!ok) {
         g_h1n.net.active = 0;
@@ -1441,12 +1555,13 @@ static void H1NetLog(uint32_t nowMs) {
     if (n.role == 0 && (n.guests & 0x0c)) {
         hq_h1::Unified progress;
         hq_h1::Unify(n, progress);
-        Log("halo1 progress: inputs %d/%d/%d, ack %d/%d/%d, shared ack %d consumed %d started %d",
+        Log("halo1 progress: inputs %d/%d/%d, ack %d/%d/%d, shared ack %d consumed %d started %d | retry_ms %u repeats %u/%u/%u",
             n.have[1], n.have[2], n.have[3],
             n.have[1] ? ((const hq_h1::Raw*)n.raw[1])->ack : -1,
             n.have[2] ? ((const hq_h1::Raw*)n.raw[2])->ack : -1,
             n.have[3] ? ((const hq_h1::Raw*)n.raw[3])->ack : -1,
-            progress.ack, progress.consumed, progress.started);
+            progress.ack, progress.consumed, progress.started, g_h1RetryMs,
+            n.retries[1].repeats, n.retries[2].repeats, n.retries[3].repeats);
     }
     // the engine's own table of players and users, a line whenever it changes: once the level has
     // made the players, the local user has to be player p = its peer (the others have no user here)
