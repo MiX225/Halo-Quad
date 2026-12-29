@@ -1,4 +1,20 @@
-# HaloQuad
+# HaloQuad — h1.21-retry
+
+Экспериментальная сборка h1.21-retry. Комплект в mod/dist и инструкция ниже относятся к v0.14 beta для Halo 2. Эта ветка собирает отдельную WTSAPI32.dll в mod/build. Всем участникам лобби нужна одинаковая сборка.
+
+Чтобы отключить столкновения игроков, добавьте h1_no_player_collision=1 в секцию [haloquad] файла %LOCALAPPDATA%\HaloQuad\haloquad.ini. По умолчанию столкновения включены. Для кооператива Halo CE на 3–4 игроков включите h1_net4=1. Интервал повторных попыток по умолчанию составляет 50 мс.
+
+Для сборки и проверки запустите эти команды из корня репозитория в bat-файле с установленными VS 2022 C++ Build Tools.
+
+~~~bat
+setlocal
+call mod\build.bat || exit /b 1
+set "LOCALAPPDATA=%CD%\mod\build"
+mod\build\selftest.exe "%CD%\mod\build\WTSAPI32.dll"
+endlocal
+~~~
+
+## Halo 2 · v0.14 beta
 
 **Сетевой кооператив на 4 игроков в кампании Halo 2 (Anniversary) внутри Halo: The Master Chief Collection (Steam).**
 

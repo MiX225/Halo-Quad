@@ -1,4 +1,20 @@
-# HaloQuad
+# HaloQuad — h1.21-retry
+
+Experimental source build h1.21-retry. The kit in mod/dist and the release guide below cover v0.14 beta for Halo 2. This branch builds a separate WTSAPI32.dll in mod/build. Use the same build throughout the lobby.
+
+In [haloquad] in %LOCALAPPDATA%\HaloQuad\haloquad.ini, set h1_no_player_collision=1 to disable player collisions (off by default). Enable expanded Halo CE co-op with h1_net4=1. The default retry interval is 50 ms.
+
+Build and test from the repository root in a Windows batch file with VS 2022 C++ Build Tools.
+
+~~~bat
+setlocal
+call mod\build.bat || exit /b 1
+set "LOCALAPPDATA=%CD%\mod\build"
+mod\build\selftest.exe "%CD%\mod\build\WTSAPI32.dll"
+endlocal
+~~~
+
+## Halo 2 · v0.14 beta
 
 **4-player online co-op for the Halo 2 (Anniversary) campaign in Halo: The Master Chief Collection (Steam).**
 
