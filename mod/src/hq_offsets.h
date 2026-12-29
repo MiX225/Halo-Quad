@@ -122,6 +122,7 @@ enum H2HookId {
     H2H_FRAG_DISPATCH,   // 0x00880850  void (handler, int connection, u32 type, u32 size, data): a message from fragments
     H2H_RECORD_CREATE,   // 0x008AA420  void (observer, snapshot): the record of a snapshot for one guest (v0.13)
     H2H_SNAPSHOT_PUSH,   // 0x0088E160  u8 (session, snapshot): a snapshot enters the list of the ticks (v0.13)
+    H2H_CONTACT_ADDED, H2H_UPDATE_WRITE, H2H_UPDATE_READ,
     H2H_COUNT
 };
 
@@ -167,6 +168,9 @@ static const H2HookBytes kH2HookBytes[H2H_COUNT] = {
     {0x00880850, 5, {0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74}, "h2 fragment dispatch"},
     {0x008AA420, 6, {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x83}, "h2 update record create"},
     {0x0088E160, 5, {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83}, "h2 snapshot push"},
+    {0x00795ec0,7,{0x40,0x55,0x56,0x48,0x83,0xec,0x68,0x83},"h2 contact added"},
+    {0x008b9890,5,{0x48,0x89,0x5c,0x24,0x08,0x57,0x48,0x83},"h2 update write"},
+    {0x008b96e0,5,{0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x6c},"h2 update read"},
 };
 
 // ---- MCC-Win64-Shipping.exe: the shell's own cap for campaigns (v0.12) -----------------------
