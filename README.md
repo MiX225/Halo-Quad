@@ -27,6 +27,10 @@ Every player needs the same build and the same versions of the campaign maps. Fo
 - **Halo 2.** Start at **Cairo Station**. The Armory can still disband a lobby during training. The lobby may also close after the final cutscenes.
 - **Network.** Both games limit redundant sends without capping FPS. These intervals do not guarantee low latency. RC1 does not include experimental Anniversary support for custom maps.
 
+[![Cursed Halo · Three-player co-op](docs/screenshots/ce-cursed-halo.jpg)](docs/screenshots/ce-cursed-halo.jpg)
+
+*Cursed Halo · Three-player co-op*
+
 ## Settings
 
 Edit `%LOCALAPPDATA%\HaloQuad\haloquad.ini` under `[haloquad]`, then restart MCC. Missing keys use the defaults below. For switches, `1` enables the option and `0` disables it. **All** means use matching settings across the lobby. **Host** and **Client** refer to the current session role. **Local** affects only this PC.
