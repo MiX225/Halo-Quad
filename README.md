@@ -12,7 +12,12 @@ Play the **Halo CE and Halo 2 campaigns with 3–4 players** in Halo: The Master
 
 ## Installation
 
-Every player needs the same build and the same versions of the campaign maps. For Halo 2, install the Halo 2 multiplayer component and [Halo 2 3/4 Player Co-Op Fixes](https://steamcommunity.com/sharedfiles/filedetails/?id=3730810482).
+**Recommended campaigns for 3–4 players.** We tested multiplayer with the Workshop campaigns below. Compatibility with the unmodified campaigns has not been verified.
+
+- **Halo CE** — [Halo CE 3/4 Player Co-Op Fixes](https://steamcommunity.com/sharedfiles/filedetails/?id=3686670451)
+- **Halo 2** — [Halo 2 3/4 Player Co-Op Fixes](https://steamcommunity.com/sharedfiles/filedetails/?id=3730810482). Also install the Halo 2 multiplayer component.
+
+Everyone should use the same HaloQuad build and campaign version. The host should select the corresponding Co-Op Fixes campaign in MCC.
 
 1. Close MCC. Extract the RC1 archive or use the files in `mod/dist` from the RC1 source tree. Back up the current DLL, if present, and the XML below.
 2. Copy `WTSAPI32.dll` next to `MCC-Win64-Shipping.exe` in `<MCC>\mcc\binaries\Win64\`. Leave Windows system files untouched.

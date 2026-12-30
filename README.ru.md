@@ -12,7 +12,12 @@
 
 ## Установка
 
-Всем участникам нужны одинаковые версии мода и карт кампании. Для Halo 2 установите компонент мультиплеера Halo 2 и [Halo 2 3/4 Player Co-Op Fixes](https://steamcommunity.com/sharedfiles/filedetails/?id=3730810482).
+**Рекомендуемые кампании для игры втроём и вчетвером.** Сетевые тесты проходили на картах из Workshop, указанных ниже. Совместимость с оригинальными кампаниями без модификаций пока не проверена.
+
+- **Halo CE** — [Halo CE 3/4 Player Co-Op Fixes](https://steamcommunity.com/sharedfiles/filedetails/?id=3686670451)
+- **Halo 2** — [Halo 2 3/4 Player Co-Op Fixes](https://steamcommunity.com/sharedfiles/filedetails/?id=3730810482). Дополнительно установите мультиплеер Halo 2.
+
+У всех участников должны совпадать версии HaloQuad и карт. При создании лобби хосту нужно выбрать в MCC соответствующую кампанию Co-Op Fixes.
 
 1. Закройте MCC. Распакуйте архив RC1 или возьмите файлы из `mod/dist` в исходниках RC1. Сохраните резервные копии заменяемых файлов.
 2. Скопируйте `WTSAPI32.dll` в `<MCC>\mcc\binaries\Win64\` рядом с `MCC-Win64-Shipping.exe`. Системные файлы Windows не трогайте.
