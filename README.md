@@ -25,6 +25,8 @@ Share the resulting `mod\build\WTSAPI32.dll` with every player.
 
 ## Installation on every PC
 
+**Recommended for 3–4 players** — [Halo CE 3/4 Player Co-Op Fixes](https://steamcommunity.com/sharedfiles/filedetails/?id=3686670451) on Steam Workshop. We tested multiplayer with this campaign. Compatibility with the unmodified Halo CE campaign has not been verified. The host should select the Co-Op Fixes campaign in MCC.
+
 1. Close MCC. Back up the files you are about to change.
 2. Copy the DLL to `<MCC>\mcc\binaries\Win64\` beside the game executable. Leave Windows system files alone.
 3. In `<MCC>\Data\careerdb\careerdb.xml`, set `MaxPlayers="4"` on the `Campaign` element named `$CAMPAIGN_H1_HEADER`. The old XML in `mod/dist` still limits Halo CE to two players.

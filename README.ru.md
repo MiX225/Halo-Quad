@@ -25,6 +25,8 @@ cmd /c "set LOCALAPPDATA=%CD%\mod\build&& mod\build\selftest.exe mod\build\WTSAP
 
 ## Установка на каждом ПК
 
+**Для игры втроём и вчетвером рекомендуем [Halo CE 3/4 Player Co-Op Fixes](https://steamcommunity.com/sharedfiles/filedetails/?id=3686670451) из Steam Workshop.** Сетевые тесты проходили на картах этого мода. Совместимость с оригинальной кампанией Halo CE без модификаций пока не проверена. При создании лобби хосту следует выбрать кампанию Co-Op Fixes в MCC.
+
 1. Закройте MCC. Сделайте резервные копии изменяемых файлов.
 2. Скопируйте DLL в `<MCC>\mcc\binaries\Win64\` рядом с исполняемым файлом игры. Системные файлы Windows не трогайте.
 3. В `<MCC>\Data\careerdb\careerdb.xml` задайте `MaxPlayers="4"` у элемента `Campaign` с именем `$CAMPAIGN_H1_HEADER`. В старом XML из `mod/dist` для Halo CE остался лимит в два игрока.
