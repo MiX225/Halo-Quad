@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.14-h1.21-retry · Halo: Combat Evolved
+
+- Space out host retries for unchanged records in three- and four-player sessions. The default interval is 50 ms.
+- The modified campaign passed testing. Cursed Halo reused a spawn successfully, but one client stalled on the next map.
+
+
 ## v0.14-h1.15 - 2026-12-26 (experimental)
 
 - Both guests reached tick 2304 in h1.14 but merged zero action extensions.
