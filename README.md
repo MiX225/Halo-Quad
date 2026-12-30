@@ -1,8 +1,12 @@
 # HaloQuad v1.0-rc1
 
-[Русский](README.ru.md) · [Settings](#settings) · [Changelog](CHANGELOG.md) · [License](LICENSE.txt)
+[Русский](README.ru.md) · [Installation](#installation) · [Settings](#settings) · [Troubleshooting](#reports-and-diagnostic-keys) · [Changelog](CHANGELOG.md) · [License](LICENSE.txt)
 
 Play the **Halo CE and Halo 2 campaigns with 3–4 players** in Halo: The Master Chief Collection on Steam (Windows x64, MCC **1.3528.0.0**). Both campaigns use the same `WTSAPI32.dll`. Switch games from the MCC menu without replacing files.
+
+| Halo CE · Two Warthogs | Halo 2 · Cairo Station |
+|:---:|:---:|
+| [![Two Warthogs side by side in co-op](docs/screenshots/ce-warthogs.jpg)](docs/screenshots/ce-warthogs.jpg) | [![Three teammates marked in green on Cairo Station](docs/screenshots/h2-cairo.jpg)](docs/screenshots/h2-cairo.jpg) |
 
 **Release candidate.** The individual builds `h1.21-retry` and `h2.6-retry` were tested in multiplayer. The combined DLL has passed offline checks. A group playtest of RC1 is still pending.
 
