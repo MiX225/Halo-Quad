@@ -905,6 +905,7 @@ static int MsgKindSlot(uint64_t table, int32_t type) {
 
 // FUN_1808B2540: writes "type, size, body" into an outgoing packet.
 #include "hq_h2_diag_log.h"
+#include "hq_h2_pace_glue.h"
 static void HqMsgEncode(uint64_t table, void* writer, int type, uint32_t size, void* data) {
     if(type==H2_SYNCHRONOUS_UPDATE) DiagObserve(h2diag::encode,0,data,size);
     int k = MsgKindSlot(table, type);
@@ -1298,7 +1299,9 @@ static void FragSent(const uint8_t* base, const uint8_t* conn) {
 // fragments instead, if their queue has room for the whole message - a message cut short would
 // leave the other machine waiting for a piece that never comes.
 static void HqGenericSend(void* session, int channel, int observer, int guaranteed, int type, uint32_t size, void* data) {
+    // Keep diagnostics before filtering to compare requested and forwarded counts.
     if(type==H2_SYNCHRONOUS_UPDATE) DiagObserve(-1,observer,data,size);
+    if(guaranteed && PaceSkip(session,observer,type,size,data)) return;
     if (data && type==0x23 && size==0x1110 && g_optNetLog) {
         uint8_t flags[3]={};
         if(Rd((uint8_t*)data+0x2c,flags,3))
@@ -1592,6 +1595,7 @@ static void HqLostCallback(int reason) {
 #include "hq_h2_armory.h"
 static uint64_t HqGameLoad(void* def) {
     H2ContactReset();
+    PaceReset();
     if(g_optNetLog) DiagReset();
     int32_t type = -1;
     if (def) Rd(def, &type, 4);
@@ -1604,7 +1608,7 @@ static uint64_t HqGameLoad(void* def) {
     __try { result=g_origGameLoad(def); }
     __finally { g_reloading=saved; }
     g_campaignPlayers=0;
-    if ((g_optArmory || g_transition || g_contactReady) && type == 1 && (result & 255)) {
+    if ((g_optArmory || g_transition || g_contactReady || g_retryMs || g_actionMs) && type == 1 && (result & 255)) {
         const uint8_t* base = (const uint8_t*)g_engines[0].base;
         int count = -1, session = SessionState();
         uint32_t fingerprint = 0;
@@ -1614,6 +1618,11 @@ static uint64_t HqGameLoad(void* def) {
             Rd32((void*)(players+0x24)) == 0x224) total = Rd32((void*)(players+0x3c));
         if(session==5 && total<=4) g_campaignPlayers=(int)total;
         H2ContactStart(session,total);
+        if(total>=2 && total<=4 && (session==5 || session==3)) {
+            PaceReset(session==5 ? 1 : 2);
+            Log("halo2 pace: role=%s players=%u retry_ms=%u action_ms=%u Ctrl+F10 local bypass",
+                session==5?"host":"client",total,g_retryMs,g_actionMs);
+        }
         if(!g_optArmory) return result;
         const char* status = hq_armory::Load(base, (size_t)(g_h2End-base), session, total, count, fingerprint, g_timed);
         Log("halo2 armory: %s session=%d players=%u nodes=%d fingerprint=%08x", status, session, total, count, fingerprint);
@@ -1965,8 +1974,8 @@ static void H2InstallNetLog(Engine& e) {
     need[H2H_CONTACT_ADDED]=need[H2H_UPDATE_WRITE]=need[H2H_UPDATE_READ]=contactBuild;
     need[H2H_FRAG_RECV] = need[H2H_REASSEMBLE] = need[H2H_FRAME_RESULT] = g_optNetLog != 0;
     need[H2H_GENERIC_SEND] = need[H2H_MSG_SEND] = need[H2H_FRAG_DISPATCH] = g_optBigSync != 0;
-    if(g_transition || g_optNetLog) need[H2H_GENERIC_SEND]=true;
-    if(g_optNetLog) need[H2H_GAME_START_STOP]=true;
+    if(g_transition || g_optNetLog || g_retryMs || g_actionMs) need[H2H_GENERIC_SEND]=true;
+    if(g_optNetLog || g_retryMs || g_actionMs) need[H2H_GAME_START_STOP]=true;
     need[H2H_MSG_ENCODE] = g_optNetLog || g_optBigSync || g_optSyncBlocks;
     if (g_optSyncBlocks) need[H2H_MSG_DECODE] = true;    // the guests keep the blocks of players 3..4
     need[H2H_RECORD_CREATE] = need[H2H_SNAPSHOT_PUSH] = g_optSyncBlocks != 0;
@@ -2228,6 +2237,7 @@ static void NetSummary(bool traffic) {
             rxMsg, rxBytes, pr, prb, prMax, errRx, rx);
     }
     DiagSummary();
+    PaceSummary();
     RxPathSummary();
     NetFlow();
     SyncSummary();
@@ -2507,6 +2517,7 @@ static void OnLoaded(Engine& e) {
             InterlockedExchange(&g_rxpMax[i], 0);
         }
         for (int i = 0; i < SY_COUNT; ++i) InterlockedExchange(&g_syn[i], 0);
+        PaceReset();
         DiagReset();
         HqSyncReset(g_sync);                     // the update numbers start again with every game
         g_events.state = HQ_XB_EV_NONE;
@@ -2517,7 +2528,7 @@ static void OnLoaded(Engine& e) {
         memset(g_mgrAddr, 0, sizeof(g_mgrAddr));
         g_mgr = NULL;
         g_h2End = (uint8_t*)e.base + nt->OptionalHeader.SizeOfImage;
-        if (g_optNetLog || g_optBigSync || g_optSyncBlocks || g_optArmory || g_transition) {
+        if (g_optNetLog || g_optBigSync || g_optSyncBlocks || g_optArmory || g_transition || g_retryMs || g_actionMs) {
             H2InstallNetLog(e);
             if (g_optNetLog && g_optIfaceLog) H2InstallIfaceLog(e);
         }
@@ -2688,7 +2699,7 @@ static DWORD WINAPI Worker(void*) {
     Sleep(200);                    // the engines are loaded by MCC shortly after its start
     MccInstall();                  // the shell is there from the first moment: its cap and traces
     ULONGLONG nextSummary = 1000;
-    bool heldF9 = false, phaseHeld[3]={};
+    bool heldF9 = false, heldBypass=false, phaseHeld[3]={};
     unsigned marks = 0;
     hq_h1::GfxTrace gfx = {};
     for (;;) {
@@ -2700,6 +2711,13 @@ static DWORD WINAPI Worker(void*) {
                 Log("coop F9 marker #%u", ++marks);
         }
         heldF9 = f9;
+        const bool bypassKey=(GetAsyncKeyState(VK_CONTROL)&0x8000) && (GetAsyncKeyState(VK_F10)&0x8000);
+        if(bypassKey && !heldBypass && g_paceRole) {
+            DWORD pid=0;
+            GetWindowThreadProcessId(GetForegroundWindow(),&pid);
+            if(pid==GetCurrentProcessId()) PaceToggle();
+        }
+        heldBypass=bypassKey;
         if(g_optNetLog && g_engines[0].loaded) {
             for(int j=0;j<3;++j) {
                 const bool down=(GetAsyncKeyState(VK_F6+j)&0x8000)!=0;
@@ -2767,6 +2785,10 @@ static void LoadOptions() {
     g_timed = GetPrivateProfileIntW(L"haloquad", L"h2_armory_timed", 1, path) != 0;
     g_transition = g_optH2Patch && GetPrivateProfileIntW(L"haloquad", L"h2_transition", 1, path) != 0;
     g_optH2Pass = GetPrivateProfileIntW(L"haloquad", L"h2_no_player_collision", 0, path) != 0;
+    g_retryMs=GetPrivateProfileIntW(L"haloquad",L"h2_retry_ms",16,path);
+    g_actionMs=GetPrivateProfileIntW(L"haloquad",L"h2_action_ms",8,path);
+    if(g_retryMs>50) g_retryMs=16;
+    if(g_actionMs>16) g_actionMs=8;
     g_optArmory = g_optH2Patch && GetPrivateProfileIntW(L"haloquad", L"h2_armory_auto", 1, path) != 0;
     g_optPollMs = (int)GetPrivateProfileIntW(L"haloquad", L"poll_ms", 1, path);
     if (g_optPollMs < 1) g_optPollMs = 1;
@@ -2881,7 +2903,7 @@ static BOOL CALLBACK StartOnce(PINIT_ONCE, PVOID, PVOID*) {
     GetModuleFileNameW((HMODULE)&__ImageBase, self, MAX_PATH);
     g_mccBase = (const uint8_t*)GetModuleHandleW(L"MCC-Win64-Shipping.exe");
     g_mccEnd = g_mccBase ? g_mccBase + ImageSize(g_mccBase) : NULL;
-    Log("---- HaloQuad v0.14-h2.5-contact start (h2_armory_auto=%d): %ws (h2_patch=%d poll_ms=%d h2_fake_players=%d h2_fake_mode=%d "
+    Log("---- HaloQuad v0.14-h2.6-retry start (h2_armory_auto=%d): %ws (h2_patch=%d poll_ms=%d h2_fake_players=%d h2_fake_mode=%d "
         "h2_fake_network=%d h2_quit_to_mcc=%d h2_netlog=%d h2_ifacelog=%d h2_one_link=%d h2_big_sync=%d "
         "h2_sync_blocks=%d mcc_campaign_cap=%d mcc_log=%d h1_log=%d h1_net4=%d)", g_optArmory, self,
         g_optH2Patch, g_optPollMs, g_optFakePlayers, g_optFakeMode, g_optFakeNetwork, g_optQuitToMcc, g_optNetLog,

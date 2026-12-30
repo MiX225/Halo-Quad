@@ -10,6 +10,7 @@ static bool Rd(const void* p,void* out,size_t n){memcpy(out,p,n);return true;}
 #include "../src/hq_h2_armory.h"
 #include "../src/hq_h2_transition.h"
 #include "../src/hq_h2_diag.h"
+#include "test_pace.h"
 static void TestDiag() {
     static h2diag::State d={};
     auto& a=d.streams[d.Peer(5)];
@@ -46,6 +47,7 @@ static std::vector<Node> ReadNodes(const wchar_t* path) {
     return v;
 }
 int wmain(int argc,wchar_t** argv){
+    TestPace();
     TestDiag();
     if(argc!=5)return 2;
     HANDLE file=CreateFileW(argv[1],GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,0,NULL);

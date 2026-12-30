@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.14-h2.6-retry · Halo 2
+
+- Pace repeated host requests and unchanged client actions without limiting rendering FPS. Defaults are 16 ms and 8 ms respectively.
+- Tested four-player co-op and optional player collision disabling. The Armory can still disband the lobby. Start at Cairo Station.
+
+
 ## v0.14 beta — 2026-12-19
 
 First public beta. Tested with three players through the whole Halo 2 campaign.
