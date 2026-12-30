@@ -1682,6 +1682,9 @@ static uint64_t T10Hook(int a, int b, int c, uint64_t d) {
 }
 
 // The offset table against the real engine file: every hook signature and byte patch must be there.
+#include <initializer_list>
+#include "../src/hq_h2_contact.h"
+#include "contact_test.h"
 static int CheckOffsets(const wchar_t* path) {
     FILE* f = _wfopen(path, L"rb");
     if (!f) {
@@ -1731,6 +1734,13 @@ static int CheckOffsets(const wchar_t* path) {
     };
     At at = {d, sec, (int)nt->FileHeader.NumberOfSections};
     int bad = 0;
+    for (auto& sig : h2contact::checks) {
+        auto actual=at(sig.rva,8);
+        if (!actual || memcmp(actual,sig.bytes,8)) {
+            ++bad;
+            printf("FAIL H2 contact layout %x\n",sig.rva);
+        }
+    }
     for (int i = 0; i < H2H_COUNT; ++i) {
         const H2HookBytes& b = kH2HookBytes[i];
         const uint8_t* have = at(b.rva, 8);
@@ -1742,6 +1752,7 @@ static int CheckOffsets(const wchar_t* path) {
         printf("%-4s %-24s rva %08x n=%d%s%s\n", ok ? "ok" : "BAD", b.what, b.rva, b.n, ok ? "" : ": ", why);
         bad += !ok;
     }
+    if (!bad) bad+=contact_test::Native(d);
     struct Patch { const char* what; uint32_t rva; const uint8_t* bytes; int n; };
     const Patch patches[] = {
         {"h2 player count 2 -> 4", H2_PLAYER_COUNT_IMM, H2_OLD_PLAYER_COUNT, sizeof(H2_OLD_PLAYER_COUNT)},
@@ -3259,6 +3270,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     hookFails += TestVtLog();
     hookFails += TestSync();
+    hookFails += contact_test::Run();
     hookFails += TestH1(argc > 5 ? argv[5] : nullptr, argc > 6 ? argv[6] : nullptr);
     hookFails += TestH1Net();
     if (argc > 2) hookFails += CheckOffsets(argv[2]);
@@ -3331,9 +3343,10 @@ int wmain(int argc, wchar_t** argv) {
         printf("no log file at %ws\n", path);
         return 1;
     }
-    fseek(f, -(LONG)sizeof(char) * 600, SEEK_END);
-    char buf[601] = {0};
-    fread(buf, 1, 600, f);
+    // Include the complete startup line even for long paths and the RC configuration summary.
+    if (fseek(f, -2048L, SEEK_END) != 0) rewind(f);
+    char buf[2049] = {0};
+    fread(buf, 1, sizeof(buf) - 1, f);
     fclose(f);
     printf("---- log tail ----\n%s", buf);
     if (!strstr(buf, "HaloQuad v") || !strstr(buf, " start")) return 1;

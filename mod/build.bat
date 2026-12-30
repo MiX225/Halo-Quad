@@ -13,15 +13,6 @@ call "%VCVAR%" x64 >nul
 if errorlevel 1 goto novs
 cd /d "%~dp0"
 if not exist build mkdir build
-if /i "%~1"=="solo" (
-    if not exist build\solo mkdir build\solo
-    cd build\solo
-    cl /nologo /LD /MT /O2 /W4 /EHsc /DUNICODE /D_UNICODE /DHQ_SOLO_GFX ..\..\src\haloquad.cpp /link /OUT:WTSAPI32.dll /IMPLIB:wtsapi32.lib kernel32.lib user32.lib
-    if errorlevel 1 exit /b 1
-    cl /nologo /MD /O2 /W4 /EHsc ..\..\tools\selftest.cpp
-    if errorlevel 1 exit /b 1
-    exit /b 0
-)
 cl /nologo /LD /MT /O2 /W4 /EHsc /DUNICODE /D_UNICODE /Fo:build\ /Fd:build\vc140.pdb src\haloquad.cpp /link /OUT:build\WTSAPI32.dll /IMPLIB:build\wtsapi32.lib kernel32.lib user32.lib
 if errorlevel 1 exit /b 1
 cl /nologo /MT /O2 /W4 /EHsc /Fo:build\selftest.obj /Fe:build\selftest.exe tools\selftest.cpp

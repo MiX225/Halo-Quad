@@ -32,8 +32,8 @@ inline uint32_t Fingerprint(const Node* n, int first, int last) {
 inline uint32_t Ref(const Node* n, int i) {
     return (uint32_t(n[i].salt)<<16)|uint32_t(i);
 }
-inline bool Writable(const Node* n) {
-    uintptr_t p=(uintptr_t)(n+3847), end=(uintptr_t)(n+4977);
+inline bool Writable(const Node* n, int endIndex=4977) {
+    uintptr_t p=(uintptr_t)(n+3847), end=(uintptr_t)(n+endIndex);
     while(p<end) {
         MEMORY_BASIC_INFORMATION m={};
         if(!VirtualQuery((void*)p,&m,sizeof(m)) || m.State!=MEM_COMMIT ||
@@ -73,7 +73,37 @@ inline const char* Apply(Node* n, uint32_t& fingerprint) {
     n[4976].next=Ref(n,5016);
     return "Auto applied";
 }
-inline const char* Load(const uint8_t* base, size_t bytes, int session, uint32_t players, int& capacity, uint32_t& fp) {
+// The audio length of a localized cue must not decide when movement is enabled.
+// 30 HS ticks/sec. Use existing short literals and preserve the destination salts.
+struct Delay { int index, ticks; };
+constexpr Delay delays[] = {
+    {3990,30},{4167,30},{4751,120},{4777,150},{4792,105},{4814,105},
+    {4834,75},{4849,30},{4866,75},{4881,30},{4898,75},{4913,30},
+    {4930,60},{4951,30},{4978,75},{5047,120},{5090,105},{5105,120}
+};
+inline const char* Timed(Node* n, uint32_t& fp) {
+    if (Fingerprint(n,6887,6888)!=0x5c5cd558) return "skip mission";
+    fp=Fingerprint(n,3833,5018);
+    const auto tail=Fingerprint(n,5019,5111);
+    if (fp==0x91a3bb2e && tail==0xdfc67c08) {
+        for(auto d:delays) if(n[d.index].value!=(0xffff0000u|d.ticks)) return "skip different timer";
+        return n[3849].value==0xffff003c && n[4026].value==0xffff003c ?
+            "already Timed" : "skip different timer";
+    }
+    if (fp!=0xf828b9ba && fp!=0xa3af199a) return Apply(n,fp);
+    if (tail!=0x4ef36b9b) return "skip unknown movement";
+    if (!Writable(n,5106)) return "skip read-only script";
+    const char* result=Apply(n,fp);
+    if(strcmp(result,"Auto applied") && strcmp(result,"already Auto")) return result;
+    for(auto d:delays) {
+        Node& dst=n[d.index];
+        auto salt=dst.salt;
+        dst=n[4801]; dst.salt=salt;
+        dst.value=0xffff0000u | d.ticks;
+    }
+    return "Timed applied";
+}
+inline const char* Load(const uint8_t* base, size_t bytes, int session, uint32_t players, int& capacity, uint32_t& fp, bool timed=false) {
     if(players<2 || players>4) return "skip player count";
     if(session!=3 && session!=5) return "skip session";
     // Verify both the initializer and the datum access instruction before
@@ -91,7 +121,7 @@ inline const char* Load(const uint8_t* base, size_t bytes, int session, uint32_t
     if(capacity!=count) return "skip other map";
     uintptr_t data=addr+uintptr_t(a.offset);
     if(data<65536 || data%4 || data>UINTPTR_MAX-count*sizeof(Node)) return "skip address";
-    __try { return Apply((Node*)data,fp); }
+    __try { return timed ? Timed((Node*)data,fp) : Apply((Node*)data,fp); }
     __except(EXCEPTION_EXECUTE_HANDLER) { return "script access failed"; }
 }
 }

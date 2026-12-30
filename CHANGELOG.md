@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.0-rc1
+
+- Combine Halo CE h1.21-retry and Halo 2 h2.6-retry in one DLL for MCC 1.3528.0.0.
+- Enable the Halo CE transport by default. Existing explicit INI overrides still apply.
+- Set both campaign limits to four in careerdb.xml. Add a bilingual guide and a complete INI sample.
+- Skip high-frequency CE state polling unless h1_log is enabled. Exclude the standalone graphics experiment from the build.
+- Multiplayer verification of the combined DLL is pending.
+
+## v0.14-h2.6-retry · Halo 2
+
+- Pace repeated host requests and unchanged client actions without limiting rendering FPS. Defaults are 16 ms and 8 ms respectively.
+- Tested four-player co-op and optional player collision disabling. The Armory can still disband the lobby. Start at Cairo Station.
+
+
 ## v0.14-h1.21-retry · Halo: Combat Evolved
 
 - Space out host retries for unchanged records in three- and four-player sessions. The default interval is 50 ms.

@@ -11,7 +11,7 @@
 		<FidelityFXSuperResolution supported="true" />
 		<Campaign
 			CustomizationSupported="true"
-			MaxPlayers="2"
+			MaxPlayers="4"
 	  	  	Name="$CAMPAIGN_H1_HEADER"
 			>
 			<Resume title="$MMP_CAMPAIGN_HALOCE_RESUME_TITLE" desc="$MMP_CAMPAIGN_HALOCE_RESUME_DESC" />
