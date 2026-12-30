@@ -25,9 +25,11 @@ Share the resulting `mod\build\WTSAPI32.dll` with every player.
 
 ## Installation on every PC
 
+**Recommended for 3–4 players** — [Halo 2 3/4 Player Co-Op Fixes](https://steamcommunity.com/sharedfiles/filedetails/?id=3730810482) on Steam Workshop. We tested multiplayer with this campaign. Compatibility with the unmodified Halo 2 campaign has not been verified. The host should select the Co-Op Fixes campaign in MCC.
+
 1. Close MCC. Back up the files you are about to change.
 2. Copy the DLL to `<MCC>\mcc\binaries\Win64\` beside the game executable. Leave Windows system files alone.
-3. In `<MCC>\Data\careerdb\careerdb.xml`, set `MaxPlayers="4"` on the `Campaign` element named `$CAMPAIGN_H2_HEADER`. Install Halo 2 multiplayer and [Halo 2 3/4 Player Co-Op Fixes](https://steamcommunity.com/sharedfiles/filedetails/?id=3730810482).
+3. In `<MCC>\Data\careerdb\careerdb.xml`, set `MaxPlayers="4"` on the `Campaign` element named `$CAMPAIGN_H2_HEADER`. Install the Halo 2 multiplayer component.
 4. Install the same campaign and map versions on all PCs. Apply the settings below, then launch MCC from Steam with Easy Anti-Cheat disabled.
 5. The host creates a campaign lobby, invites the other players and selects the mission.
 

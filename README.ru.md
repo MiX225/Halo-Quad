@@ -25,9 +25,11 @@ cmd /c "set LOCALAPPDATA=%CD%\mod\build&& mod\build\selftest.exe mod\build\WTSAP
 
 ## Установка на каждом ПК
 
+**Для игры втроём и вчетвером рекомендуем [Halo 2 3/4 Player Co-Op Fixes](https://steamcommunity.com/sharedfiles/filedetails/?id=3730810482) из Steam Workshop.** Сетевые тесты проходили на картах этого мода. Совместимость с оригинальной кампанией Halo 2 без модификаций пока не проверена. При создании лобби хосту следует выбрать кампанию Co-Op Fixes в MCC.
+
 1. Закройте MCC. Сделайте резервные копии изменяемых файлов.
 2. Скопируйте DLL в `<MCC>\mcc\binaries\Win64\` рядом с исполняемым файлом игры. Системные файлы Windows не трогайте.
-3. В `<MCC>\Data\careerdb\careerdb.xml` задайте `MaxPlayers="4"` у элемента `Campaign` с именем `$CAMPAIGN_H2_HEADER`. Установите мультиплеер Halo 2 и [Halo 2 3/4 Player Co-Op Fixes](https://steamcommunity.com/sharedfiles/filedetails/?id=3730810482).
+3. В `<MCC>\Data\careerdb\careerdb.xml` задайте `MaxPlayers="4"` у элемента `Campaign` с именем `$CAMPAIGN_H2_HEADER`. Установите мультиплеер Halo 2.
 4. Установите одинаковые версии кампании и карт на всех ПК. Примените настройки ниже и запустите MCC через Steam с отключённым Easy Anti-Cheat.
 5. Хост создаёт лобби кампании, приглашает остальных игроков и выбирает миссию.
 
